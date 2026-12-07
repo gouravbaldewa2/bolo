@@ -1,0 +1,21 @@
+name: Feature idea
+description: Suggest something Bolo could do better
+labels: [idea]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What's the problem?
+      description: Describe the moment where Bolo got in your way or fell short.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help?
+      description: Your idea for fixing it. Rough is fine.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Which part of Bolo?
+      options: [Dictation, Meeting notes, Coach, Voice gym, Setup or permissions, Installing, Something new]

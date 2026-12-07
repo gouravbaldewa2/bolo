@@ -49,3 +49,11 @@ Click **Settings** at the bottom of the Bolo window. It opens Claude Code in Ter
 ```bash
 ./build/core_tests --whisper
 ```
+
+## Download
+
+Grab the latest `Bolo.zip` from [Releases](https://github.com/gouravbaldewa2/bolo/releases). You still need whisper.cpp, the Whisper model and Claude Code; [HANDOVER.md](HANDOVER.md) covers them.
+
+## Contributing
+
+Bolo is open source under the [MIT licence](LICENSE). Bug reports, ideas and pull requests are welcome; [CONTRIBUTING.md](CONTRIBUTING.md) explains how to build it, test it and send a change.

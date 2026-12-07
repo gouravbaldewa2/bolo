@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Installing for the first time?
+    url: https://github.com/gouravbaldewa2/bolo/blob/main/HANDOVER.md
+    about: The handover guide walks through every step, with a prompt Claude Code can follow for you.
