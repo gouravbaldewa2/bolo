@@ -54,6 +54,8 @@ Click **Settings** at the bottom of the Bolo window. It opens Claude Code in Ter
 
 Grab the latest `Bolo.zip` from [Releases](https://github.com/gouravbaldewa2/bolo/releases). You still need whisper.cpp, the Whisper model and Claude Code; [HANDOVER.md](HANDOVER.md) covers them.
 
+**macOS will warn you the first time you open it.** Bolo isn't notarized by Apple yet, so macOS says it can't check the app. That's expected. Click **Done**, then go to **System Settings > Privacy & Security**, scroll down, and click **Open Anyway** next to the message about Bolo. You only need to do this once.
+
 ## Contributing
 
 Bolo is open source under the [MIT licence](LICENSE). The bundled fonts in `fonts/` keep their own SIL Open Font License. Bug reports, ideas and pull requests are welcome; [CONTRIBUTING.md](CONTRIBUTING.md) explains how to build it, test it and send a change.
