@@ -56,4 +56,4 @@ Grab the latest `Bolo.zip` from [Releases](https://github.com/gouravbaldewa2/bol
 
 ## Contributing
 
-Bolo is open source under the [MIT licence](LICENSE). Bug reports, ideas and pull requests are welcome; [CONTRIBUTING.md](CONTRIBUTING.md) explains how to build it, test it and send a change.
+Bolo is open source under the [MIT licence](LICENSE). The bundled fonts in `fonts/` keep their own SIL Open Font License. Bug reports, ideas and pull requests are welcome; [CONTRIBUTING.md](CONTRIBUTING.md) explains how to build it, test it and send a change.
