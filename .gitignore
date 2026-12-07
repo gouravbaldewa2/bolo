@@ -1,0 +1,16 @@
+# Build output
+build/
+.DS_Store
+
+# Local working files, not part of the app
+brag-output*/
+icon-concepts/
+icon-options/
+ui-preview/
+.impeccable/
+launch-posts.md
+bolo-menu-bar-icons.png
+
+# Demo clips are cut from other people's YouTube videos for personal use only.
+# The app links to the original videos instead when these aren't present.
+demos/*.mp4

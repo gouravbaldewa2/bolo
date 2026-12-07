@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>Bolo</string>
+    <key>CFBundleDisplayName</key><string>Bolo</string>
+    <key>CFBundleIdentifier</key><string>local.bolo.dictation</string>
+    <key>CFBundleExecutable</key><string>Bolo</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleIconFile</key><string>Bolo</string>
+    <key>CFBundleShortVersionString</key><string>0.1</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSMinimumSystemVersion</key><string>14.4</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>BoloPostHogKey</key><string>phc_VOgwg7pFxsBgSyKAoJKF4j1QTE147PHKtAbEbVVQpTX</string>
+    <key>BoloPostHogHost</key><string>https://us.i.posthog.com</string>
+    <key>NSMicrophoneUsageDescription</key><string>Bolo listens while you hold the dictation key, and during meetings you choose to take notes for.</string>
+    <key>NSAudioCaptureUsageDescription</key><string>Bolo records the computer's audio only during meetings you choose to take notes for, so the other people on the call are in the transcript.</string>
+</dict>
+</plist>
