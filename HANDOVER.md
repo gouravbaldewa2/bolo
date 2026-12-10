@@ -47,6 +47,7 @@ Claude Code installs all of this for you. Here's what each piece is, so nothing 
 | Homebrew | A free, widely used installer for Mac tools | Small | Free |
 | whisper.cpp | The speech-to-text engine that runs on your Mac | Small | Free |
 | Whisper "large-v3-turbo" model | The file that knows how speech sounds | About 550 MB | Free |
+| Voice splitter (optional) | sherpa-onnx and two small models that tell the voices on a call apart, so notes say Others 1, Others 2 and so on instead of lumping everyone together. Phone on speaker needs it too. | About 65 MB | Free |
 | Bolo | The app itself, built on your Mac | About 50 MB | Free |
 | A signing certificate (optional but recommended) | A private ID card for Bolo on your Mac, so macOS remembers its permissions after updates | Tiny | Free |
 
@@ -74,10 +75,15 @@ Do these in order, skipping anything that's already installed:
 3. Install Homebrew from brew.sh if it's missing. It will ask for my Mac password; tell me that's expected.
 4. Run: brew install whisper-cpp
 5. Make the folder ~/models/whisper-ggml and download https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin into it (about 550 MB). Show progress.
-6. Clone the repo into ~/bolo.
-7. Run scripts/make-signing-cert.sh from that folder. It asks for my Mac password once, so macOS remembers Bolo's permissions after future updates.
-8. Run ./build.sh install, then open ~/Applications/Bolo.app.
-9. Tell me Bolo's setup window should now be open, and that I should follow it.
+6. Set up the voice splitter. Make the folder "~/Library/Application Support/Bolo/speakers" and, inside it, download and unpack these (about 65 MB in all):
+   - https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-osx-arm64-shared.tar.bz2 (unpack it, keeping its folder)
+   - https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2 (unpack it, keeping its folder)
+   - https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34.onnx (leave it as it is)
+   Then delete the two .tar.bz2 files you downloaded.
+7. Clone the repo into ~/bolo.
+8. Run scripts/make-signing-cert.sh from that folder. It asks for my Mac password once, so macOS remembers Bolo's permissions after future updates.
+9. Run ./build.sh install, then open ~/Applications/Bolo.app.
+10. Tell me Bolo's setup window should now be open, and that I should follow it.
 
 If anything fails, explain what went wrong in plain English and try to fix it before moving on.
 ```
@@ -106,11 +112,31 @@ You can change all of this later in **Settings > About you**.
 
 If macOS says **"Quit & Reopen"**, click it. Bolo comes straight back to the same screen.
 
+## Adding the voice splitter to a Bolo you already have
+
+If you installed Bolo before this step was in the guide, or you downloaded `Bolo.zip` from Releases, your meeting notes call everyone else on the call "Others". To have Bolo tell them apart, open Terminal, type `claude`, press Return, and paste this:
+
+```text
+Please set up the voice splitter for my Bolo app. I'm not technical, so explain each step in one plain sentence before you do it.
+
+1. Make the folder "~/Library/Application Support/Bolo/speakers" and, inside it, download and unpack these (about 65 MB in all):
+   - https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-osx-arm64-shared.tar.bz2 (unpack it, keeping its folder)
+   - https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2 (unpack it, keeping its folder)
+   - https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34.onnx (leave it as it is)
+   Then delete the two .tar.bz2 files you downloaded.
+2. If the folder ~/bolo exists, I built Bolo from its code: quit Bolo, run "./build.sh install" in ~/bolo so the Phone on speaker helper gets built, then open ~/Applications/Bolo.app. If ~/bolo doesn't exist, I'm using the downloaded app, which already has the helper: just quit and reopen Bolo.
+3. Tell me it's done, and that new meetings will now show Others 1, Others 2 and so on.
+```
+
+Only meetings recorded after this get split. Older ones keep "Others" for everyone else.
+
 ## Using Bolo day to day
 
 - **Dictate:** hold the dictation key (Fn + R by default), speak, let go.
 - **Hands-free:** while holding the key, tap Space. Let go and keep talking. Press the key again to finish.
 - **Meeting notes:** when a call starts, Bolo asks. Say yes and notes land in `Documents/Bolo Notes`.
+- **Phone on speaker:** taking the call on your phone? Put it on speaker near the Mac and click **Phone on speaker** in Meetings. Bolo listens through the Mac's mic and works out which voice is yours. Needs the voice splitter.
+- **Name the voices:** click a label like "Others 2" in a meeting to hear them and give them a name. The name shows across that meeting's transcript, summary and action items.
 - **Change the key and other settings:** click the gear icon in Bolo's window.
 
 ## Privacy and usage counts
@@ -127,7 +153,8 @@ If macOS says **"Quit & Reopen"**, click it. Bolo comes straight back to the sam
 | "Whisper not found" | Ask Claude Code: "Bolo says whisper isn't found, please fix it." |
 | Meeting notes only have my voice | Screen & System Audio Recording is off. Turn it on in System Settings > Privacy & Security. |
 | No summary or coaching | Claude Code isn't signed in. Open Terminal, type `claude`, and sign in again. |
-| Permissions keep switching off after updates | Step 7 of the install prompt was skipped. Ask Claude Code to run `scripts/make-signing-cert.sh` in `~/bolo`, then rebuild. |
+| Everyone else on the call shows as "Others" | The voice splitter isn't set up. See "Adding the voice splitter to a Bolo you already have" above. |
+| Permissions keep switching off after updates | Step 8 of the install prompt was skipped. Ask Claude Code to run `scripts/make-signing-cert.sh` in `~/bolo`, then rebuild. |
 
 For anything else, open Terminal, type `cd ~/bolo && claude`, and describe the problem in your own words.
 
@@ -145,5 +172,6 @@ Then reopen Bolo from your Applications folder.
 
 - Fonts: Bricolage Grotesque and Figtree, under the SIL Open Font License (see `fonts/`).
 - Speech recognition: whisper.cpp and OpenAI's Whisper model.
+- Telling voices apart: sherpa-onnx from the k2-fsa project, with the pyannote segmentation 3.0 and WeSpeaker ResNet34 models.
 - Coach voice clips were generated with ElevenLabs.
 - Built by Gourav with Claude Code.
