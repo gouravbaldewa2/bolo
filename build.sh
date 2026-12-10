@@ -21,14 +21,10 @@ ls coach/*.mp3 >/dev/null 2>&1 && cp coach/*.mp3 "$APP/Contents/Resources/Coach/
 mkdir -p "$APP/Contents/Resources/Demos"
 ls demos/*.mp4 >/dev/null 2>&1 && cp demos/*.mp4 "$APP/Contents/Resources/Demos/"
 clang $FLAGS $FRAMEWORKS src/BoloCore.m src/Hub.m src/main.m -o "$APP/Contents/MacOS/Bolo"
-# The voiceprint helper links the speech library Bolo downloads for telling voices apart. Without that
-# download there is nothing to link, and room mode just numbers every voice instead of finding yours.
-# No rpath: the library sits under each user's own home folder, so Bolo points the helper at it when it runs it.
-SHERPA="$HOME/Library/Application Support/Bolo/speakers/sherpa-onnx-v2.0.4-osx-arm64-shared"
-if [ -f "$SHERPA/include/sherpa-onnx/c-api/c-api.h" ]; then
-  clang -O2 -Wall tools/voiceprint.c -I"$SHERPA/include" -L"$SHERPA/lib" -lsherpa-onnx-c-api -o "$APP/Contents/MacOS/bolo-voiceprint"
-  cp "$APP/Contents/MacOS/bolo-voiceprint" build/bolo-voiceprint
-fi
+# The voiceprint helper loads the speech library Bolo downloads for telling voices apart when it runs, so it
+# builds whether or not that download is there yet.
+clang -O2 -Wall tools/voiceprint.c -o "$APP/Contents/MacOS/bolo-voiceprint"
+cp "$APP/Contents/MacOS/bolo-voiceprint" build/bolo-voiceprint
 # macOS ties permissions to the app's signature. An ad-hoc one changes on every build, so each
 # update loses Accessibility and Input Monitoring. With the local certificate from
 # scripts/make-signing-cert.sh the signature stays the same and the permissions stick.

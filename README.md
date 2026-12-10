@@ -14,7 +14,10 @@ Hold a key, speak, let go, and your words appear wherever the cursor is. Speech-
 - **Dock:** while Bolo is open, right-click its Dock icon and choose Options > Keep in Dock.
 - **If typing fails:** a card shows the text with a **Copy** button, and the text is left on your clipboard so Cmd+V works. "Copy last transcript" is always in the menu bar.
 - **Meetings:** when Zoom, Teams, FaceTime, WhatsApp, Slack, Discord, Webex or a browser has been using the microphone for a few seconds, a card asks: *Take notes*, *Not this one*, or *Never for this app*. Ignoring it means no recording. Once notes are running, the menu bar shows a red "Notes" label. When the call ends, Bolo asks whether to stop, and stops on its own after 30 seconds.
-- **Notes** are saved in `~/Documents/Bolo Notes/<date> <app>/`: `transcript.md` (Me and Others, with timestamps), `summary.md` (if the Claude summary is on), and the two audio files.
+- **Phone on speaker:** taking the call on your phone? Put it on speaker near the Mac and click **Phone on speaker** in Meetings, or pick *Start notes for a phone on speaker* from the menu bar. Bolo records the room with the Mac's mic and works out which voice is yours. Needs the voice splitter (below).
+- **Name the voices:** click a label like "Others 2" in a meeting's transcript, summary or action items to hear a few seconds of them and give them a name. The name shows everywhere in that meeting.
+- **Action items** can be grouped by person, date, topic or type, or cut down to *Just mine*.
+- **Notes** are saved in `~/Documents/Bolo Notes/<date> <app>/`: `transcript.md` (Me and Others, or Others 1, Others 2 and so on with the voice splitter, with timestamps), `summary.md` (if the Claude summary is on), and the two audio files. If the voices are split again after the notes were written, Bolo rewrites the notes so they name the same people as the transcript.
 
 ## First run: permissions
 
@@ -28,6 +31,14 @@ macOS will ask for these. Bolo needs all four:
 | Screen & System Audio Recording | Meetings only, so the other people on the call are in the transcript |
 
 Bolo's first-run setup window asks for each one in turn. If you run `scripts/make-signing-cert.sh` once, macOS keeps these permissions across updates; without it, macOS may ask again after each rebuild.
+
+## Telling voices apart (optional)
+
+Out of the box, everyone on a call except you is "Others". With the voice splitter, Bolo separates them into Others 1, Others 2 and so on, and Phone on speaker can find your voice in a room recording.
+
+The setup window's last step offers it: one click downloads sherpa-onnx v2.0.4 and two models (pyannote segmentation 3.0 and WeSpeaker ResNet34), about 66 MB from GitHub, into `~/Library/Application Support/Bolo/speakers/`. Everything runs on the Mac. You can skip it and add it later with the prompt in [HANDOVER.md](HANDOVER.md#adding-the-voice-splitter-to-a-bolo-you-already-have).
+
+Once it's set up, Bolo also keeps your 12 most recent dictation clips (up to 15 seconds each) in `speakers/my-voice/`, as samples of your voice for Phone on speaker. They never leave the Mac.
 
 ## Settings
 
@@ -48,6 +59,12 @@ Click **Settings** at the bottom of the Bolo window. It opens Claude Code in Ter
 
 ```bash
 ./build/core_tests --whisper
+```
+
+To rehearse Phone on speaker on a saved call (it mixes both sides onto one track and checks Bolo finds you):
+
+```bash
+./build/core_tests --room "$HOME/Documents/Bolo Notes/<meeting folder>"
 ```
 
 ## Download

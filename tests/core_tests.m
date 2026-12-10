@@ -1068,6 +1068,39 @@ int main(int argc, const char *argv[]) {
             for (NSNumber *k in [v.allObjects sortedArrayUsingSelector:@selector(compare:)]) printf("Others %ld: %lu lines\n", (long)k.integerValue, (unsigned long)[v countForObject:k]);
             return 0;
         }
+        NSUInteger vii = [args indexOfObject:@"--voice-install"];
+        if (vii != NSNotFound && vii + 2 < args.count) {
+            // Runs the setup window's voice splitter install from local copies of the three downloads
+            // (file:// URLs), so it checks downloading, unpacking and progress without the network.
+            NSString *src = args[vii + 1], *dest = args[vii + 2];
+            NSMutableArray *dl = [NSMutableArray array];
+            for (NSDictionary *d in BoloVoiceSplitDownloads()) {
+                NSString *f = [src stringByAppendingPathComponent:[d[@"url"] lastPathComponent]];
+                NSNumber *size = [[NSFileManager defaultManager] attributesOfItemAtPath:f error:nil][NSFileSize];
+                NSMutableDictionary *m = [d mutableCopy];
+                m[@"url"] = [NSURL fileURLWithPath:f].absoluteString; m[@"bytes"] = size ?: @1;
+                [dl addObject:m];
+            }
+            __block double last = -1; __block BOOL rose = YES, finished = NO; __block NSString *error = nil;
+            NSDate *t0 = [NSDate date];
+            BoloInstallVoiceSplit(dest, dl, ^(double f) { if (f < last) rose = NO; last = f; },
+                                  ^(NSString *err) { error = err; finished = YES; });
+            while (!finished && [t0 timeIntervalSinceNow] > -300) [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+            printf("   finished in %.1f s, last progress %.2f%s\n", -[t0 timeIntervalSinceNow], last, error ? [error UTF8String] : "");
+            CheckTrue(@"voice splitter install finishes with no error", finished && !error);
+            CheckTrue(@"progress only goes up and ends at 1", rose && last == 1);
+            NSFileManager *fm = [NSFileManager defaultManager];
+            CheckTrue(@"everything Bolo looks for is in place",
+                      [fm isExecutableFileAtPath:[dest stringByAppendingPathComponent:@"sherpa-onnx-v2.0.4-osx-arm64-shared/bin/sherpa-onnx-offline-speaker-diarization"]]
+                      && [fm fileExistsAtPath:[dest stringByAppendingPathComponent:@"sherpa-onnx-pyannote-segmentation-3-0/model.onnx"]]
+                      && [fm fileExistsAtPath:[dest stringByAppendingPathComponent:@"wespeaker_en_voxceleb_resnet34.onnx"]]);
+            finished = NO; last = -1;
+            BoloInstallVoiceSplit(dest, dl, ^(double f) { last = f; }, ^(NSString *err) { error = err; finished = YES; });
+            while (!finished && [t0 timeIntervalSinceNow] > -320) [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+            CheckTrue(@"a second run finds it all there and finishes at once", finished && !error);
+            printf("\n%s\n", failures ? "SOME FAILED" : "ALL PASSED (0 failures)");
+            return failures ? 1 : 0;
+        }
         NSUInteger rmi = [args indexOfObject:@"--room"];
         if (rmi != NSNotFound && rmi + 1 < args.count) {
             // Rehearses room mode on a saved call: both sides of 10 minutes from the second half mixed onto one

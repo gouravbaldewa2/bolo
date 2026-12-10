@@ -160,6 +160,12 @@ NSString *BoloTranscriptMarkdown(NSString *title, NSDate *start, NSDate *end, NS
 
 // Telling the other side's voices apart (sherpa-onnx, run on this Mac). Installed under supportDir/speakers.
 BOOL BoloVoiceSplitInstalled(void);
+// The three downloads behind telling voices apart: url, bytes, and whether it is an archive to unpack.
+NSArray<NSDictionary *> *BoloVoiceSplitDownloads(void);
+// Downloads and unpacks them into dir (nil for Bolo's own speakers folder), skipping any already there.
+// progress gets 0 to 1 on the main queue; done gets nil or a sentence saying what went wrong.
+void BoloInstallVoiceSplit(NSString *_Nullable dir, NSArray<NSDictionary *> *_Nullable downloads,
+                           void (^progress)(double fraction), void (^done)(NSString *_Nullable error));
 // Who spoke when in a recording: [{"start": ms, "end": ms, "voice": 0-based}], or nil if it couldn't run.
 NSArray<NSDictionary *> *_Nullable BoloVoiceTurns(NSString *wavPath, NSString *_Nullable *_Nullable errorOut);
 // Folds voices heard only in scraps (under 30 s and 3% of the talk) into whoever spoke nearest. Exposed for tests.

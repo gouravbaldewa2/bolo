@@ -2,10 +2,61 @@
 //   bolo-voiceprint MODEL WAV                       -> "all v1 v2 ..." for the whole file
 //   bolo-voiceprint MODEL WAV label:s-e,s-e ...     -> one line per label, times in milliseconds
 // Bolo runs it as its own process so a crash in the speech library can't take the app down.
+//
+// It loads the speech library (sherpa-onnx) when it runs rather than linking it, so Bolo can be built before
+// the library is downloaded. The few types below mirror sherpa-onnx v2.0.4's c-api.h.
+#include <dlfcn.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "sherpa-onnx/c-api/c-api.h"
+
+typedef struct SherpaOnnxOnlineStream SherpaOnnxOnlineStream;
+typedef struct SherpaOnnxSpeakerEmbeddingExtractor SherpaOnnxSpeakerEmbeddingExtractor;
+typedef struct SherpaOnnxSpeakerEmbeddingExtractorConfig {
+    const char *model;
+    int32_t num_threads;
+    int32_t debug;
+    const char *provider;
+} SherpaOnnxSpeakerEmbeddingExtractorConfig;
+typedef struct SherpaOnnxWave {
+    const float *samples;
+    int32_t sample_rate;
+    int32_t num_samples;
+} SherpaOnnxWave;
+
+static const SherpaOnnxSpeakerEmbeddingExtractor *(*SherpaOnnxCreateSpeakerEmbeddingExtractor)(const SherpaOnnxSpeakerEmbeddingExtractorConfig *);
+static void (*SherpaOnnxDestroySpeakerEmbeddingExtractor)(const SherpaOnnxSpeakerEmbeddingExtractor *);
+static int32_t (*SherpaOnnxSpeakerEmbeddingExtractorDim)(const SherpaOnnxSpeakerEmbeddingExtractor *);
+static const SherpaOnnxOnlineStream *(*SherpaOnnxSpeakerEmbeddingExtractorCreateStream)(const SherpaOnnxSpeakerEmbeddingExtractor *);
+static int32_t (*SherpaOnnxSpeakerEmbeddingExtractorIsReady)(const SherpaOnnxSpeakerEmbeddingExtractor *, const SherpaOnnxOnlineStream *);
+static const float *(*SherpaOnnxSpeakerEmbeddingExtractorComputeEmbedding)(const SherpaOnnxSpeakerEmbeddingExtractor *, const SherpaOnnxOnlineStream *);
+static void (*SherpaOnnxSpeakerEmbeddingExtractorDestroyEmbedding)(const float *);
+static void (*SherpaOnnxOnlineStreamAcceptWaveform)(const SherpaOnnxOnlineStream *, int32_t, const float *, int32_t);
+static void (*SherpaOnnxOnlineStreamInputFinished)(const SherpaOnnxOnlineStream *);
+static void (*SherpaOnnxDestroyOnlineStream)(const SherpaOnnxOnlineStream *);
+static const SherpaOnnxWave *(*SherpaOnnxReadWave)(const char *);
+static void (*SherpaOnnxFreeWave)(const SherpaOnnxWave *);
+
+static int load_library(void) {
+    // Bolo sets DYLD_FALLBACK_LIBRARY_PATH to the library's folder; the home-folder path covers running it by hand.
+    void *lib = dlopen("libsherpa-onnx-c-api.dylib", RTLD_NOW);
+    if (!lib && getenv("HOME")) {
+        char path[2048];
+        snprintf(path, sizeof path, "%s/Library/Application Support/Bolo/speakers/sherpa-onnx-v2.0.4-osx-arm64-shared/lib/libsherpa-onnx-c-api.dylib", getenv("HOME"));
+        lib = dlopen(path, RTLD_NOW);
+    }
+    if (!lib) { fprintf(stderr, "could not load the speech library: %s\n", dlerror()); return 0; }
+#define LOAD(fn) if (!(*(void **)&fn = dlsym(lib, #fn))) { fprintf(stderr, "speech library is missing %s\n", #fn); return 0; }
+    LOAD(SherpaOnnxCreateSpeakerEmbeddingExtractor) LOAD(SherpaOnnxDestroySpeakerEmbeddingExtractor)
+    LOAD(SherpaOnnxSpeakerEmbeddingExtractorDim) LOAD(SherpaOnnxSpeakerEmbeddingExtractorCreateStream)
+    LOAD(SherpaOnnxSpeakerEmbeddingExtractorIsReady) LOAD(SherpaOnnxSpeakerEmbeddingExtractorComputeEmbedding)
+    LOAD(SherpaOnnxSpeakerEmbeddingExtractorDestroyEmbedding) LOAD(SherpaOnnxOnlineStreamAcceptWaveform)
+    LOAD(SherpaOnnxOnlineStreamInputFinished) LOAD(SherpaOnnxDestroyOnlineStream)
+    LOAD(SherpaOnnxReadWave) LOAD(SherpaOnnxFreeWave)
+#undef LOAD
+    return 1;
+}
 
 static void print_embedding(const SherpaOnnxSpeakerEmbeddingExtractor *ex, const char *label, int rate, const float *s, int n) {
     if (n < rate * 1.5) { fprintf(stderr, "%s: under 1.5 s of audio, skipped\n", label); return; }
@@ -25,6 +76,7 @@ static void print_embedding(const SherpaOnnxSpeakerEmbeddingExtractor *ex, const
 
 int main(int argc, char **argv) {
     if (argc < 3) { fprintf(stderr, "usage: %s MODEL WAV [label:startMs-endMs,...]...\n", argv[0]); return 2; }
+    if (!load_library()) return 5;
     SherpaOnnxSpeakerEmbeddingExtractorConfig cfg;
     memset(&cfg, 0, sizeof cfg);
     cfg.model = argv[1]; cfg.num_threads = 4; cfg.provider = "cpu";

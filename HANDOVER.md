@@ -47,7 +47,7 @@ Claude Code installs all of this for you. Here's what each piece is, so nothing 
 | Homebrew | A free, widely used installer for Mac tools | Small | Free |
 | whisper.cpp | The speech-to-text engine that runs on your Mac | Small | Free |
 | Whisper "large-v3-turbo" model | The file that knows how speech sounds | About 550 MB | Free |
-| Voice splitter (optional) | sherpa-onnx and two small models that tell the voices on a call apart, so notes say Others 1, Others 2 and so on instead of lumping everyone together. Phone on speaker needs it too. | About 65 MB | Free |
+| Voice splitter (optional) | sherpa-onnx and two small models that tell the voices on a call apart, so notes say Others 1, Others 2 and so on instead of lumping everyone together. Phone on speaker needs it too. | About 66 MB | Free |
 | Bolo | The app itself, built on your Mac | About 50 MB | Free |
 | A signing certificate (optional but recommended) | A private ID card for Bolo on your Mac, so macOS remembers its permissions after updates | Tiny | Free |
 
@@ -75,7 +75,7 @@ Do these in order, skipping anything that's already installed:
 3. Install Homebrew from brew.sh if it's missing. It will ask for my Mac password; tell me that's expected.
 4. Run: brew install whisper-cpp
 5. Make the folder ~/models/whisper-ggml and download https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin into it (about 550 MB). Show progress.
-6. Set up the voice splitter. Make the folder "~/Library/Application Support/Bolo/speakers" and, inside it, download and unpack these (about 65 MB in all):
+6. Set up the voice splitter. Make the folder "~/Library/Application Support/Bolo/speakers" and, inside it, download and unpack these (about 66 MB in all):
    - https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-osx-arm64-shared.tar.bz2 (unpack it, keeping its folder)
    - https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2 (unpack it, keeping its folder)
    - https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34.onnx (leave it as it is)
@@ -90,7 +90,7 @@ If anything fails, explain what went wrong in plain English and try to fix it be
 
 ## Step 3: Bolo's setup window
 
-When Bolo opens for the first time, a setup window walks you through two short steps.
+When Bolo opens for the first time, a setup window walks you through two short steps, plus an optional third.
 
 **Tell Bolo about you.**
 
@@ -112,6 +112,8 @@ You can change all of this later in **Settings > About you**.
 
 If macOS says **"Quit & Reopen"**, click it. Bolo comes straight back to the same screen.
 
+**Tell voices apart (optional).** If the voice splitter isn't on your Mac yet, the last step offers it. Click **Download** (about 66 MB) and meeting notes will say which person said what instead of putting everyone else under "Others". You can carry on while it downloads, or click **Skip for now** and add it later with the prompt in "Adding the voice splitter to a Bolo you already have" below. If you used the install prompt above, it's already there and this step doesn't appear.
+
 ## Adding the voice splitter to a Bolo you already have
 
 If you installed Bolo before this step was in the guide, or you downloaded `Bolo.zip` from Releases, your meeting notes call everyone else on the call "Others". To have Bolo tell them apart, open Terminal, type `claude`, press Return, and paste this:
@@ -119,7 +121,7 @@ If you installed Bolo before this step was in the guide, or you downloaded `Bolo
 ```text
 Please set up the voice splitter for my Bolo app. I'm not technical, so explain each step in one plain sentence before you do it.
 
-1. Make the folder "~/Library/Application Support/Bolo/speakers" and, inside it, download and unpack these (about 65 MB in all):
+1. Make the folder "~/Library/Application Support/Bolo/speakers" and, inside it, download and unpack these (about 66 MB in all):
    - https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-osx-arm64-shared.tar.bz2 (unpack it, keeping its folder)
    - https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2 (unpack it, keeping its folder)
    - https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34.onnx (leave it as it is)

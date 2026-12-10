@@ -3074,7 +3074,7 @@ int main(int argc, const char *argv[]) {
             SaveView([eh contentViewForPreviewOnPage:6], [NSString stringWithFormat:@"%@/empty-dictation-%@.png", dir, mode]);
             SaveView([ch settingsPreview], [NSString stringWithFormat:@"%@/settings-%@.png", dir, mode]);
             if (getenv("BOLO_SETUP_PREVIEW"))
-                for (NSInteger st = 0; st < 2; st++)
+                for (NSInteger st = 0; st < 3; st++)
                     SaveView([SetupWindow previewWithActions:pa step:st], [NSString stringWithFormat:@"%@/setup-%ld-%@.png", dir, (long)st, mode]);
         }
         NSApp.appearance = nil;

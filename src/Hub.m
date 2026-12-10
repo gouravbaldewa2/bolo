@@ -8358,7 +8358,13 @@ static NSArray<NSArray *> *SetupLanguages(void) {
 @implementation SetupWindow {
     __weak id<BoloHubActions> _actions;
     NSWindow *_window;
-    NSInteger _step;              // 0 about you, 1 permissions
+    NSInteger _step;              // 0 about you, 1 permissions, 2 telling voices apart
+    BOOL _voiceStep;              // the voice splitter wasn't there when setup opened, so it gets a step
+    double _voiceProgress;        // -1 before the download starts
+    BOOL _voiceDone;
+    NSString *_voiceError;
+    NSProgressIndicator *_voiceBar;
+    NSTextField *_voiceStatus;
     BOOL _editing;                // opened from Settings: just the details, then close
     NSTextField *_name, *_other, *_goals, *_error;
     NSMutableArray<NSButton *> *_roles;
@@ -8377,6 +8383,7 @@ static SetupWindow *gSetup;
     NSDictionary *st = [actions hubSettings];
     // After macOS's "Quit & Reopen", carry on with the permissions rather than asking for the name again.
     gSetup->_step = editing || ![st[@"userName"] length] ? 0 : 1;
+    gSetup->_voiceStep = !editing && !BoloVoiceSplitInstalled();
     [gSetup build];
     [gSetup->_window center];
     [NSApp activateIgnoringOtherApps:YES];
@@ -8386,6 +8393,9 @@ static SetupWindow *gSetup;
 + (NSView *)previewWithActions:(id<BoloHubActions>)actions step:(NSInteger)step {
     SetupWindow *s = [[SetupWindow alloc] initWithActions:actions];
     s->_step = step;
+    s->_voiceStep = YES;
+    if (getenv("BOLO_VOICE_PROGRESS")) s->_voiceProgress = atof(getenv("BOLO_VOICE_PROGRESS"));
+    if (s->_voiceProgress >= 1) s->_voiceDone = YES;
     [s build];
     return s->_window.contentView;
 }
@@ -8394,6 +8404,7 @@ static SetupWindow *gSetup;
     if ((self = [super init])) {
         _actions = actions;
         _asked = [NSMutableSet set];
+        _voiceProgress = -1;
         _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 640, 700)
                                               styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskFullSizeContentView
                                                 backing:NSBackingStoreBuffered defer:NO];
@@ -8416,23 +8427,26 @@ static SetupWindow *gSetup;
     root.fill = Paper();
     _window.contentView = root;
     CGFloat x = 48, w = 640 - 96, y = 52;
-    NSString *kicker = _editing ? @"Your details" : [NSString stringWithFormat:@"Step %ld of 2", (long)_step + 1];
+    NSString *kicker = _editing ? @"Your details" : [NSString stringWithFormat:@"Step %ld of %d", (long)_step + 1, _voiceStep ? 3 : 2];
     NSTextField *k = Text(kicker, Sans(13, NSFontWeightBold), Muted());
     k.frame = NSMakeRect(x, y, w, 18); [root addSubview:k];
     y += 24;
-    NSString *title = _step == 0 ? @"Tell Bolo about you" : @"Let Bolo in";
+    NSString *title = _step == 0 ? @"Tell Bolo about you" : _step == 1 ? @"Let Bolo in" : @"Tell voices apart";
     NSTextField *t = Text(title, Display(30), Ink());
     t.frame = NSMakeRect(x, y, w, 38); [root addSubview:t];
     y += 46;
     NSString *lede = _step == 0
         ? @"The coach uses this to give you advice that fits your work. It stays on this Mac, and you can change it later in Settings."
-        : @"macOS asks you to switch on four things. Click Allow on each one, then turn Bolo on in the window that opens.";
+        : _step == 1 ? @"macOS asks you to switch on four things. Click Allow on each one, then turn Bolo on in the window that opens."
+        : @"Optional, and you can skip it. With it, meeting notes say which person said what, instead of putting everyone else under \u201cOthers\u201d. "
+          @"It also lets Bolo pick out your voice when you take a call on your phone's speaker.";
     NSTextField *l = [NSTextField wrappingLabelWithString:lede];
     l.font = Sans(14.5, NSFontWeightRegular); l.textColor = Muted();
     l.frame = NSMakeRect(x, y, w, TextHeight(lede, l.font, w) + 4); [root addSubview:l];
     y += l.frame.size.height + 24;
     if (_step == 0) [self buildAboutIn:root x:x y:y w:w];
-    else [self buildPermissionsIn:root x:x y:y w:w];
+    else if (_step == 1) [self buildPermissionsIn:root x:x y:y w:w];
+    else [self buildVoicesIn:root x:x y:y w:w];
 }
 
 static NSTextField *SetupField(NSString *value, NSString *placeholder) {
@@ -8600,10 +8614,12 @@ static CGFloat SetupLabel(NSView *root, NSString *s, CGFloat x, CGFloat y, CGFlo
     tip = [tip stringByAppendingString:@"\n\nBolo sends anonymous usage counts so its maker knows how many people use it. Never your words, audio or details. You can switch this off in Settings."];
     NSTextField *tipField = [NSTextField wrappingLabelWithString:tip];
     tipField.font = Sans(13, NSFontWeightRegular); tipField.textColor = Muted();
-    tipField.frame = NSMakeRect(x, y, w, TextHeight(tip, tipField.font, w) + 4);
+    // Wraps short of the bottom button so the two never overlap.
+    tipField.frame = NSMakeRect(x, y, w - 190, TextHeight(tip, tipField.font, w - 190) + 4);
     [root addSubview:tipField];
 
-    PrimaryButton *done = all ? Primary(@"Start using Bolo", self, @selector(finish)) : Secondary(@"Finish later", self, @selector(finish));
+    PrimaryButton *done = _voiceStep ? (all ? Primary(@"Next", self, @selector(toVoices)) : Secondary(@"Do this later", self, @selector(toVoices)))
+                        : all ? Primary(@"Start using Bolo", self, @selector(finish)) : Secondary(@"Finish later", self, @selector(finish));
     CGFloat dw = PrimaryWidth(done);
     done.frame = NSMakeRect(x + w - dw, 700 - 48 - 40, dw, 40);
     [root addSubview:done];
@@ -8636,6 +8652,93 @@ static CGFloat SetupLabel(NSView *root, NSString *s, CGFloat x, CGFloat y, CGFlo
     if (first && [name isEqualToString:@"Input Monitoring"] && CGRequestListenEventAccess()) return;
     if (first && [name hasPrefix:@"Screen"] && CGRequestScreenCaptureAccess()) return;
     [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:[@"x-apple.systempreferences:com.apple.preference.security?" stringByAppendingString:perm[1]]]];
+}
+
+- (void)toVoices { _step = 2; [self build]; }
+
+static NSString *SetupMB(double bytes) { return [NSString stringWithFormat:@"%.0f MB", bytes / 1e6]; }
+
+- (void)buildVoicesIn:(NSView *)root x:(CGFloat)x y:(CGFloat)y w:(CGFloat)w {
+    double total = 0;
+    for (NSDictionary *d in BoloVoiceSplitDownloads()) total += [d[@"bytes"] doubleValue];
+    BOOL running = _voiceProgress >= 0 && !_voiceDone && !_voiceError;
+    FlippedView *card = [FlippedView new];
+    card.fill = _voiceDone ? GoodTint() : Card(); card.border = CardEdge(); card.radius = 16;
+    CGFloat ch = running ? 132 : 104;
+    card.frame = NSMakeRect(x, y, w, ch);
+    [root addSubview:card];
+    NSImageView *iv = [NSImageView imageViewWithImage:Symbol(@"person.2.wave.2", 18, _voiceDone ? GoodInk() : Ink()) ?: [NSImage new]];
+    iv.frame = NSMakeRect(18, 18, 26, 24); [card addSubview:iv];
+    NSTextField *n = Text(@"Voice splitter", Sans(15, NSFontWeightBold), Ink());
+    n.frame = NSMakeRect(54, 16, w - 54 - 170, 20); [card addSubview:n];
+    NSString *about = [NSString stringWithFormat:@"A free speech toolkit (sherpa-onnx) and two small models, about %@ from GitHub, downloaded once. "
+                       @"It runs on this Mac, so call audio still never leaves it.", SetupMB(total)];
+    NSTextField *why = [NSTextField wrappingLabelWithString:about];
+    why.font = Sans(13, NSFontWeightRegular); why.textColor = Muted();
+    why.frame = NSMakeRect(54, 39, w - 54 - 170, TextHeight(about, why.font, w - 54 - 170) + 4);
+    [card addSubview:why];
+    if (_voiceDone) {
+        NSImageView *tick = [NSImageView imageViewWithImage:Symbol(@"checkmark.circle.fill", 16, GoodInk()) ?: [NSImage new]];
+        tick.frame = NSMakeRect(w - 104, 30, 20, 20); [card addSubview:tick];
+        NSTextField *ready = Text(@"Ready", Sans(14, NSFontWeightBold), GoodInk());
+        ready.frame = NSMakeRect(w - 80, 31, 70, 19); [card addSubview:ready];
+    } else if (!running) {
+        PrimaryButton *b = Primary(_voiceError ? @"Try again" : @"Download", self, @selector(downloadVoices));
+        CGFloat bw = MAX(110, PrimaryWidth(b));
+        b.frame = NSMakeRect(w - 18 - bw, 22, bw, 36);
+        [card addSubview:b];
+    }
+    _voiceBar = nil; _voiceStatus = nil;
+    if (running) {
+        _voiceBar = [NSProgressIndicator new];
+        _voiceBar.style = NSProgressIndicatorStyleBar; _voiceBar.indeterminate = NO;
+        _voiceBar.minValue = 0; _voiceBar.maxValue = 1; _voiceBar.doubleValue = _voiceProgress;
+        _voiceBar.frame = NSMakeRect(54, 100, w - 54 - 18, 12);
+        [card addSubview:_voiceBar];
+        _voiceStatus = Text(@"", Sans(12.5, NSFontWeightMedium), Muted());
+        _voiceStatus.frame = NSMakeRect(w - 170, 26, 152, 18);
+        _voiceStatus.alignment = NSTextAlignmentRight;
+        [card addSubview:_voiceStatus];
+        [self showVoiceProgress:_voiceProgress];
+    }
+    y += ch + 14;
+    NSString *tip = _voiceDone ? @"Done. Your next meeting's notes will say who said what, and you can name each voice by clicking it."
+                  : _voiceError ?: running ? @"You can keep going while this downloads. Bolo finishes it in the background."
+                  : @"Skip it and notes still work, with everyone else on the call under \u201cOthers\u201d. You can add this later from the handover guide on GitHub.";
+    NSTextField *tipField = [NSTextField wrappingLabelWithString:tip];
+    tipField.font = Sans(13, NSFontWeightRegular); tipField.textColor = _voiceError ? RGB(0.78, 0.25, 0.2) : Muted();
+    tipField.frame = NSMakeRect(x, y, w, TextHeight(tip, tipField.font, w) + 4);
+    [root addSubview:tipField];
+    PrimaryButton *done = _voiceDone ? Primary(@"Start using Bolo", self, @selector(finish))
+                        : Secondary(running ? @"Start using Bolo" : @"Skip for now", self, @selector(finish));
+    CGFloat dw = PrimaryWidth(done);
+    done.frame = NSMakeRect(x + w - dw, 700 - 48 - 40, dw, 40);
+    [root addSubview:done];
+}
+
+- (void)showVoiceProgress:(double)f {
+    double total = 0;
+    for (NSDictionary *d in BoloVoiceSplitDownloads()) total += [d[@"bytes"] doubleValue];
+    _voiceBar.doubleValue = f;
+    _voiceStatus.stringValue = [NSString stringWithFormat:@"%.0f of %@", f * total / 1e6, SetupMB(total)];
+}
+
+- (void)downloadVoices {
+    _voiceProgress = 0; _voiceError = nil;
+    [self build];
+    __weak typeof(self) weakSelf = self;
+    BoloInstallVoiceSplit(nil, nil, ^(double f) {
+        typeof(self) me = weakSelf;
+        if (!me) return;
+        me->_voiceProgress = f;
+        [me showVoiceProgress:f];
+    }, ^(NSString *error) {
+        typeof(self) me = weakSelf;
+        if (!me) return;
+        me->_voiceError = error;
+        me->_voiceDone = !error;
+        if (me->_window.isVisible && me->_step == 2) [me build];
+    });
 }
 
 - (void)finish {

@@ -1517,9 +1517,122 @@ static NSString *VoiceSplitBin(void) {
 static NSString *VoiceSegModel(void) { return [VoiceSplitDir() stringByAppendingPathComponent:@"sherpa-onnx-pyannote-segmentation-3-0/model.onnx"]; }
 static NSString *VoiceEmbedModel(void) { return [VoiceSplitDir() stringByAppendingPathComponent:@"wespeaker_en_voxceleb_resnet34.onnx"]; }
 
-BOOL BoloVoiceSplitInstalled(void) {
+static BOOL BoloVoiceSplitInstalledIn(NSString *dir) {
     NSFileManager *fm = [NSFileManager defaultManager];
-    return [fm isExecutableFileAtPath:VoiceSplitBin()] && [fm fileExistsAtPath:VoiceSegModel()] && [fm fileExistsAtPath:VoiceEmbedModel()];
+    return [fm isExecutableFileAtPath:[dir stringByAppendingPathComponent:@"sherpa-onnx-v2.0.4-osx-arm64-shared/bin/sherpa-onnx-offline-speaker-diarization"]]
+        && [fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"sherpa-onnx-pyannote-segmentation-3-0/model.onnx"]]
+        && [fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"wespeaker_en_voxceleb_resnet34.onnx"]];
+}
+
+BOOL BoloVoiceSplitInstalled(void) { return BoloVoiceSplitInstalledIn(VoiceSplitDir()); }
+
+NSArray<NSDictionary *> *BoloVoiceSplitDownloads(void) {
+    NSString *base = @"https://github.com/k2-fsa/sherpa-onnx/releases/download/";
+    return @[
+        @{@"url": [base stringByAppendingString:@"v2.0.4/sherpa-onnx-v2.0.4-osx-arm64-shared.tar.bz2"], @"bytes": @32212661,
+          @"unpack": @YES, @"makes": @"sherpa-onnx-v2.0.4-osx-arm64-shared"},
+        @{@"url": [base stringByAppendingString:@"speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2"], @"bytes": @6958444,
+          @"unpack": @YES, @"makes": @"sherpa-onnx-pyannote-segmentation-3-0"},
+        // "recongition" is how sherpa-onnx spells this release tag.
+        @{@"url": [base stringByAppendingString:@"speaker-recongition-models/wespeaker_en_voxceleb_resnet34.onnx"], @"bytes": @26534404,
+          @"unpack": @NO, @"makes": @"wespeaker_en_voxceleb_resnet34.onnx"},
+    ];
+}
+
+@interface BoloVoiceSplitInstaller : NSObject <NSURLSessionDownloadDelegate>
+@end
+
+@implementation BoloVoiceSplitInstaller {
+    NSString *_dir;
+    NSArray<NSDictionary *> *_todo;
+    NSUInteger _index;
+    double _total, _finished;
+    NSURLSession *_session;
+    void (^_progress)(double);
+    void (^_done)(NSString *);
+}
+
+static NSMutableSet *gVoiceSplitInstallers;   // keeps each install alive until it finishes
+
+- (instancetype)initWithDir:(NSString *)dir downloads:(NSArray *)downloads progress:(void (^)(double))progress done:(void (^)(NSString *))done {
+    if ((self = [super init])) {
+        _dir = dir; _progress = progress; _done = done;
+        NSMutableArray *todo = [NSMutableArray array];
+        for (NSDictionary *d in downloads)
+            if (![[NSFileManager defaultManager] fileExistsAtPath:[dir stringByAppendingPathComponent:d[@"makes"]]]) [todo addObject:d];
+        _todo = todo;
+        for (NSDictionary *d in todo) _total += [d[@"bytes"] doubleValue];
+    }
+    return self;
+}
+
+- (void)start {
+    @synchronized (NSNull.class) { if (!gVoiceSplitInstallers) gVoiceSplitInstallers = [NSMutableSet set]; [gVoiceSplitInstallers addObject:self]; }
+    [[NSFileManager defaultManager] createDirectoryAtPath:_dir withIntermediateDirectories:YES attributes:nil error:nil];
+    _session = [NSURLSession sessionWithConfiguration:NSURLSessionConfiguration.defaultSessionConfiguration delegate:self delegateQueue:nil];
+    [self next];
+}
+
+- (void)next {
+    if (_index >= _todo.count) { [self finish:nil]; return; }
+    [[_session downloadTaskWithURL:[NSURL URLWithString:_todo[_index][@"url"]]] resume];
+}
+
+- (void)report:(double)bytes {
+    double f = _total > 0 ? MIN(1, bytes / _total) : 1;
+    void (^p)(double) = _progress;
+    dispatch_async(dispatch_get_main_queue(), ^{ p(f); });
+}
+
+- (void)finish:(NSString *)error {
+    [_session finishTasksAndInvalidate];
+    if (!error && !BoloVoiceSplitInstalledIn(_dir)) error = @"The files downloaded but something is missing. Try again.";
+    if (!error) [self report:_total];
+    void (^d)(NSString *) = _done;
+    dispatch_async(dispatch_get_main_queue(), ^{ d(error); });
+    @synchronized (NSNull.class) { [gVoiceSplitInstallers removeObject:self]; }
+}
+
+- (void)URLSession:(NSURLSession *)session downloadTask:(NSURLSessionDownloadTask *)task didWriteData:(int64_t)written
+ totalBytesWritten:(int64_t)soFar totalBytesExpectedToWrite:(int64_t)expected {
+    [self report:_finished + soFar];
+}
+
+- (void)URLSession:(NSURLSession *)session downloadTask:(NSURLSessionDownloadTask *)task didFinishDownloadingToURL:(NSURL *)location {
+    NSDictionary *d = _todo[_index];
+    NSHTTPURLResponse *r = (NSHTTPURLResponse *)task.response;
+    if ([r isKindOfClass:[NSHTTPURLResponse class]] && r.statusCode >= 400) { [task cancel]; return; }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *name = [d[@"url"] lastPathComponent];
+    BOOL ok;
+    if ([d[@"unpack"] boolValue]) {
+        // The file at location vanishes when this method returns, so unpack it now.
+        NSString *err = nil;
+        ok = BoloRun(@"/usr/bin/tar", @[@"-xjf", location.path, @"-C", _dir], nil, nil, 600, nil, &err) == 0
+             && [fm fileExistsAtPath:[_dir stringByAppendingPathComponent:d[@"makes"]]];
+    } else {
+        NSString *dest = [_dir stringByAppendingPathComponent:name];
+        [fm removeItemAtPath:dest error:nil];
+        ok = [fm moveItemAtURL:location toURL:[NSURL fileURLWithPath:dest] error:nil];
+    }
+    if (!ok) { [self finish:[NSString stringWithFormat:@"Couldn't unpack %@. Try again.", name]]; return; }
+    _finished += [d[@"bytes"] doubleValue];
+    _index++;
+    [self next];
+}
+
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+    NSHTTPURLResponse *r = (NSHTTPURLResponse *)task.response;
+    BOOL refused = [r isKindOfClass:[NSHTTPURLResponse class]] && r.statusCode >= 400;
+    if (_index < _todo.count && (error || refused)) {
+        if (refused) [self finish:@"The download server said no. Try again in a while."];
+        else [self finish:@"The download stopped. Check your internet connection and try again."];
+    }
+}
+@end
+
+void BoloInstallVoiceSplit(NSString *dir, NSArray<NSDictionary *> *downloads, void (^progress)(double), void (^done)(NSString *)) {
+    [[[BoloVoiceSplitInstaller alloc] initWithDir:dir ?: VoiceSplitDir() downloads:downloads ?: BoloVoiceSplitDownloads() progress:progress done:done] start];
 }
 
 NSArray<NSDictionary *> *BoloParseVoiceTurns(NSString *output) {
