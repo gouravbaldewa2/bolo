@@ -22,6 +22,11 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic) double meetingCardTimeoutSec;
 @property (nonatomic) double meetingEndGraceSec;
 @property (nonatomic) double meetingMaxHours;
+@property (nonatomic, copy) NSString *meetingEndAction;   // when the call app lets go of the mic: "ask", "stop" or "keep"
+@property (nonatomic) BOOL autoStartNotes;               // start notes for a noticed call without asking
+@property (nonatomic) BOOL openNotesWhenReady;           // open the Notetaker page once the summary is written
+@property (nonatomic, copy) NSString *meetingShortcut;   // "", "opt+m" or "ctrl+opt+m"; starts or stops notes
+@property (nonatomic) BOOL hideFromScreenShare;          // keep Bolo's windows out of screen shares and screenshots
 @property (nonatomic, copy) NSArray<NSString *> *neverAskApps;
 @property (nonatomic) BOOL summarizeWithClaude;
 @property (nonatomic, copy) NSString *claudePath;
@@ -125,6 +130,19 @@ NSArray<NSDictionary *> *_Nullable BoloTranscribeSegments(BoloConfig *cfg, NSStr
 @class BoloWhisperServer;
 NSArray<NSDictionary *> *_Nullable BoloTranscribeMeetingAudio(BoloConfig *cfg, BoloWhisperServer *_Nullable server, NSString *wavPath,
                                                               NSString *language, NSString *_Nullable *_Nullable errorOut);
+// Transcribes a meeting recording while it is still being written, so only the last few seconds are left when
+// it stops. Each catch-up hears the pieces that have ended (a pause or 25 s) and leaves the open one for next time.
+// Calls block; make them off the main thread. Safe to call from different threads: they take turns.
+@interface BoloMeetingChunker : NSObject
+- (instancetype)initWithConfig:(BoloConfig *)cfg server:(BoloWhisperServer *)server wavPath:(NSString *)wavPath language:(NSString *)language;
+// Between pieces; when it answers YES the catch-up stops early (dictation goes first).
+@property (nonatomic, copy, nullable) BOOL (^shouldYield)(void);
+- (void)catchUp;
+// Transcribes what's left and returns every segment, or nil if the background Whisper failed along the way.
+- (nullable NSArray<NSDictionary *> *)finish;
+@property (nonatomic, readonly) double secondsDone;      // how much of the recording is already transcribed
+@end
+
 // Where a meeting recording is cut: @[@[startSample, length], ...], each trimmed to its speech.
 NSArray<NSArray<NSNumber *> *> *BoloMeetingPieces(const float *samples, NSUInteger count, int sampleRate);
 // Gives a recording its header back when Bolo stopped before closing it. YES if it was repaired.
@@ -139,6 +157,47 @@ NSArray<NSDictionary *> *_Nullable BoloTranscribeWords(BoloConfig *cfg, NSString
 NSArray<NSDictionary *> *BoloMergeSegments(NSArray<NSDictionary *> *me, NSArray<NSDictionary *> *others,
                                            double othersOffsetMs);
 NSString *BoloTranscriptMarkdown(NSString *title, NSDate *start, NSDate *end, NSArray<NSDictionary *> *merged);
+
+// Telling the other side's voices apart (sherpa-onnx, run on this Mac). Installed under supportDir/speakers.
+BOOL BoloVoiceSplitInstalled(void);
+// Who spoke when in a recording: [{"start": ms, "end": ms, "voice": 0-based}], or nil if it couldn't run.
+NSArray<NSDictionary *> *_Nullable BoloVoiceTurns(NSString *wavPath, NSString *_Nullable *_Nullable errorOut);
+// Folds voices heard only in scraps (under 30 s and 3% of the talk) into whoever spoke nearest. Exposed for tests.
+NSArray<NSDictionary *> *BoloTidyVoiceTurns(NSArray<NSDictionary *> *turns);
+// Parses the splitter's output lines ("0.031 -- 6.545 speaker_00"); exposed for tests.
+NSArray<NSDictionary *> *BoloParseVoiceTurns(NSString *output);
+// Gives each "Others" segment a "voice" (1, 2, ... in order of first speaking) from the turn it overlaps most.
+// Only when two or more voices are heard; otherwise the segments come back unchanged.
+NSArray<NSDictionary *> *BoloAssignVoices(NSArray<NSDictionary *> *segments, NSArray<NSDictionary *> *_Nullable turns);
+
+// Room mode: one microphone hears you and a phone on speaker. Voiceprints say which voice is you.
+NSString *BoloVoiceprintModel(void);
+NSString *BoloVoiceClipsDir(void);   // short dictation clips kept as samples of your voice
+NSDictionary<NSString *, NSArray<NSNumber *> *> *BoloParseVoiceprints(NSString *output);
+double BoloCosine(NSArray<NSNumber *> *a, NSArray<NSNumber *> *b);
+// label -> array of @[startMs, endMs]; nil groups means the whole file, labelled "all".
+NSDictionary<NSString *, NSArray<NSNumber *> *> *_Nullable BoloVoiceprints(NSString *helper, NSString *wavPath,
+    NSDictionary<NSString *, NSArray<NSArray<NSNumber *> *> *> *_Nullable groups, NSString *_Nullable *_Nullable errorOut);
+// Each voice's longest turns, up to capMs of audio, keyed "v<voice>".
+NSDictionary<NSString *, NSArray<NSArray<NSNumber *> *> *> *BoloVoiceGroups(NSArray<NSDictionary *> *turns, double capMs);
+// The voice ("v<n>") whose print is closest to yours, when it's close enough to be sure.
+NSString *_Nullable BoloPickMyVoice(NSDictionary<NSString *, NSArray<NSNumber *> *> *prints, NSArray<NSNumber *> *mine, double *_Nullable scoreOut);
+// Writes up to maxSeconds of your voice: dictation clips first (same mic as the room), then the Me side of past calls.
+double BoloBuildVoiceReference(NSString *notesFolder, NSString *clipsDir, NSString *outPath, double maxSeconds);
+// A room transcript: lines in your voice become Me, everyone else Others (numbered when there are several).
+NSArray<NSDictionary *> *BoloRoomSegments(NSArray<NSDictionary *> *segments, NSArray<NSDictionary *> *_Nullable turns, NSNumber *_Nullable myVoice);
+// The names given in a meeting's meeting.json: {"Others": othersName} plus each named voice.
+NSDictionary<NSString *, NSString *> *BoloSpeakerNames(NSDictionary *_Nullable meetingInfo);
+// Swaps "Others 2" and the like for the names given, in any text (a bullet, an owner). "Others 1" never catches "Others 12".
+NSString *BoloApplySpeakerNames(NSString *_Nullable text, NSDictionary<NSString *, NSString *> *_Nullable names);
+// YES when the notes name a voice ("Others 13") that the transcript no longer has, which happens when the voices are
+// split again after the notes were written. The notes then disagree with the transcript and need writing again.
+BOOL BoloNotesOutOfStep(NSString *_Nullable notesText, NSString *_Nullable transcript);
+// Action items grouped for the Action items tab. mode: "person" (Mine, then each person, then Nobody yet), "when"
+// (Overdue, Today, Next 7 days, Later, No date said, from due_date), "topic" (the summary's section headings) or
+// "type" (To do, Inferred). Returns [{"title", "sub", "items": [index into items]}].
+NSArray<NSDictionary *> *BoloActionGroups(NSArray<NSDictionary *> *items, NSString *mode, NSDate *today, NSArray<NSString *> *_Nullable topics,
+                                          NSDictionary<NSString *, NSString *> *_Nullable names, BOOL justMine);
 
 // Asks Claude Code (claude -p) to summarise a transcript. Text only, never audio.
 NSString *_Nullable BoloSummarizeWithClaude(BoloConfig *cfg, NSString *transcriptMarkdown,
@@ -197,13 +256,26 @@ void BoloSetMeetingInfo(NSString *dir, NSString *key, id _Nullable value);
 NSString *BoloMyNotesInDir(NSString *dir);
 void BoloSaveMyNotes(NSString *dir, NSString *text);
 NSUInteger BoloReadMinutes(NSString *_Nullable text);
-NSString *BoloReadableTranscript(NSString *_Nullable transcript, NSString *_Nullable othersName);
+// names: speaker label -> the name you gave them, e.g. {"Others": "Priya"} or {"Others 2": "Rahul"}.
+NSString *BoloReadableTranscript(NSString *_Nullable transcript, NSDictionary<NSString *, NSString *> *_Nullable names);
 NSString *BoloActionChecklist(NSDictionary *summary);
 NSString *BoloMeetingMarkdown(NSString *_Nullable title, NSString *_Nullable when, NSDictionary *_Nullable summary, NSString *_Nullable summaryPlain,
-                              NSString *_Nullable myNotes, NSString *_Nullable transcript, NSString *_Nullable othersName);
+                              NSString *_Nullable myNotes, NSString *_Nullable transcript, NSDictionary<NSString *, NSString *> *_Nullable names);
 NSString *BoloMarkdownToPlain(NSString *_Nullable md);
-NSDictionary *_Nullable BoloSummarizeStructured(BoloConfig *cfg, NSString *transcriptMarkdown,
+// How deep the notes go, from the meeting's length (its last [HH:MM:SS], or the text length when there are none):
+// {"tier": "short"/"medium"/"long", "minutes", "sectionsMin", "sectionsMax", "bulletsMin", "bulletsMax", "overview", "detail"}.
+NSDictionary *BoloSummaryShape(NSString *transcriptMarkdown);
+// folders: the user's existing folder names, so Claude can suggest one ("folder_suggestion" in the result, may be "").
+NSDictionary *_Nullable BoloSummarizeStructured(BoloConfig *cfg, NSString *transcriptMarkdown, NSArray<NSString *> *folders,
                                                 NSString *_Nullable *_Nullable errorOut);
+// Every folder name used by a meeting under the notes folder, sorted.
+NSArray<NSString *> *BoloMeetingFolders(NSString *notesFolder);
+// "Organise my notes": meetings are {"dir", "title", "overview", "date"}. Returns [{"dir", "title", "folder"}] for the
+// meetings Claude could place; the rest stay unfiled. Nothing is moved here.
+NSArray<NSDictionary *> *_Nullable BoloOrganiseMeetings(BoloConfig *cfg, NSArray<NSDictionary *> *meetings,
+                                                       NSArray<NSString *> *folders, NSString *_Nullable *_Nullable errorOut);
+// Parses that reply; exposed for tests.
+NSArray<NSDictionary *> *_Nullable BoloParseFolderPlan(NSString *reply, NSArray<NSDictionary *> *meetings);
 // Pulls the JSON object out of a model reply (tolerates code fences and stray prose) and tidies it.
 NSDictionary *_Nullable BoloParseSummaryJSON(NSString *reply);
 // Plain Markdown version of a structured summary, for copying and for summary.md.

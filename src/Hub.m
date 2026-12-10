@@ -38,6 +38,7 @@ static NSColor *Faint(void)    { return Dyn(RGB(0.604, 0.643, 0.698), RGB(0.365,
 static NSColor *Selected(void) { return Dyn(RGB(1.0, 1.0, 1.0), RGB(0.110, 0.122, 0.137)); }
 static NSColor *Gold(void)     { return RGB(0.80, 0.58, 0.18); }
 // Card edges show only in dark mode; light cards sit on the paper without an outline.
+static NSColor *RaisedEdge(void) { return Dyn(RGB(0.906, 0.914, 0.929), RGB(0.122, 0.133, 0.149)); }
 static NSColor *CardEdge(void) { return Dyn([NSColor clearColor], RGB(0.122, 0.133, 0.149)); }
 // The accent: coral by day, lime at night. Text on it is always dark navy.
 static NSColor *SaffronC(CGFloat a) {
@@ -126,20 +127,195 @@ static NSString *Compact(NSUInteger n) {
     return [f stringFromNumber:@(n)];
 }
 
+static BOOL ReduceMotion(void) { return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion; }
+
+// Every filled, rounded panel (radius 12 or more) is a raised card: a soft shadow under it and, for cards
+// small enough to be one thing (not a whole page column), a lift and a light sheen that follows the pointer.
 @interface FlippedView : NSView
 @property (nonatomic, strong) NSColor *fill;
 @property (nonatomic, strong) NSColor *border;
 @property (nonatomic) CGFloat radius;
+@property (nonatomic) BOOL flat;   // a filled panel that should stay flat on the page
 @end
-@implementation FlippedView
+@implementation FlippedView {
+    NSTrackingArea *_liftArea;
+    BOOL _hovered;
+    NSPoint _pointer;
+}
 - (BOOL)isFlipped { return YES; }
+- (BOOL)raised { return !self.flat && self.fill && self.radius >= 12 && self.fill != NSColor.clearColor; }
+- (BOOL)lifts { return [self raised] && self.bounds.size.height <= 420 && self.bounds.size.width >= 60; }
+- (BOOL)darkMode { return [[self.effectiveAppearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]] isEqualToString:NSAppearanceNameDarkAqua]; }
+
+- (void)applyShadow {
+    if (![self raised]) return;
+    self.wantsLayer = YES;
+    self.layer.masksToBounds = NO;
+    BOOL dark = [self darkMode];
+    self.layer.shadowColor = NSColor.blackColor.CGColor;
+    self.layer.shadowOpacity = _hovered ? (dark ? 0.7 : 0.16) : (dark ? 0.5 : 0.08);
+    self.layer.shadowRadius = _hovered ? 18 : 10;
+    // The layer's y runs up whatever the view does, so a negative offset puts the shadow below the card.
+    self.layer.shadowOffset = CGSizeMake(0, _hovered ? -9 : -4);
+    CGPathRef path = CGPathCreateWithRoundedRect(self.bounds, MIN(self.radius, self.bounds.size.width / 2), MIN(self.radius, self.bounds.size.height / 2), NULL);
+    self.layer.shadowPath = path;
+    CGPathRelease(path);
+}
+- (void)viewDidMoveToWindow { [super viewDidMoveToWindow]; [self applyShadow]; }
+- (void)setFrameSize:(NSSize)size { [super setFrameSize:size]; if (self.layer.shadowOpacity > 0) [self applyShadow]; }
+- (void)viewDidChangeEffectiveAppearance { [super viewDidChangeEffectiveAppearance]; [self applyShadow]; }
+
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (_liftArea) { [self removeTrackingArea:_liftArea]; _liftArea = nil; }
+    if (![self lifts]) return;
+    _liftArea = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+                                             options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect
+                                               owner:self userInfo:@{@"lift": @YES}];
+    [self addTrackingArea:_liftArea];
+}
+- (void)setHovered:(BOOL)on {
+    if (_hovered == on) return;
+    _hovered = on;
+    [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+        ctx.duration = ReduceMotion() ? 0 : 0.18;
+        ctx.allowsImplicitAnimation = YES;
+        [self applyShadow];
+        CATransform3D lift = CATransform3DMakeTranslation(0, on && !ReduceMotion() ? 3 : 0, 0);
+        self.layer.transform = lift;
+    }];
+    self.needsDisplay = YES;
+}
+- (void)mouseEntered:(NSEvent *)e { if ([e.trackingArea.userInfo[@"lift"] boolValue]) [self setHovered:YES]; else [super mouseEntered:e]; }
+- (void)mouseExited:(NSEvent *)e { if ([e.trackingArea.userInfo[@"lift"] boolValue]) [self setHovered:NO]; else [super mouseExited:e]; }
+- (void)mouseMoved:(NSEvent *)e {
+    if (_hovered) { _pointer = [self convertPoint:e.locationInWindow fromView:nil]; self.needsDisplay = YES; }
+    [super mouseMoved:e];
+}
+
 - (void)drawRect:(NSRect)r {
     if (!self.fill && !self.border) return;
     NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 0.5, 0.5) xRadius:self.radius yRadius:self.radius];
     if (self.fill) { [self.fill setFill]; [p fill]; }
+    if ([self raised]) {
+        BOOL dark = [self darkMode];
+        [NSGraphicsContext saveGraphicsState];
+        [p addClip];
+        // Light falls from above: a faint glow at the top edge, a touch of shade at the bottom.
+        NSGradient *g = [[NSGradient alloc] initWithColors:@[[NSColor colorWithWhite:1 alpha:dark ? 0.045 : 0.5], [NSColor colorWithWhite:1 alpha:0],
+                                                             [NSColor colorWithWhite:0 alpha:dark ? 0.12 : 0.018]]];
+        [g drawInRect:self.bounds angle:90];
+        if (_hovered && !ReduceMotion()) {
+            NSGradient *sheen = [[NSGradient alloc] initWithStartingColor:[NSColor colorWithWhite:1 alpha:dark ? 0.06 : 0.55]
+                                                              endingColor:[NSColor colorWithWhite:1 alpha:0]];
+            [sheen drawFromCenter:_pointer radius:0 toCenter:_pointer radius:MAX(140, self.bounds.size.width * 0.45) options:0];
+        }
+        [NSGraphicsContext restoreGraphicsState];
+        if (dark) {   // a hairline of light on the top edge reads as a bevel in dark mode
+            NSBezierPath *top = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 0.5, 0.5) xRadius:self.radius yRadius:self.radius];
+            [[NSColor colorWithWhite:1 alpha:0.07] setStroke];
+            top.lineWidth = 1;
+            [top stroke];
+        }
+    }
     if (self.border) { [self.border setStroke]; p.lineWidth = 1; [p stroke]; }
 }
 @end
+
+// Cards rising into place one after another, the first time a page or tab shows them.
+// A layer-backed view whose fill, border and sheen follow light and dark mode. Layer colours are fixed
+// values, so they're set again whenever the view's appearance changes rather than once at creation.
+@interface TintLayerView : NSView
+@property (nonatomic, strong, nullable) NSColor *fill, *stroke, *band;
+@property (nonatomic, strong, nullable) CAGradientLayer *sheen;
+@end
+@implementation TintLayerView
+- (BOOL)wantsUpdateLayer { return YES; }
+- (void)updateLayer {
+    [self.effectiveAppearance performAsCurrentDrawingAppearance:^{
+        self.layer.backgroundColor = self.fill.CGColor;
+        self.layer.borderColor = self.stroke.CGColor;
+        if (self.band) self.sheen.colors = @[(id)[self.band colorWithAlphaComponent:0].CGColor, (id)self.band.CGColor, (id)[self.band colorWithAlphaComponent:0].CGColor];
+    }];
+}
+- (void)layout { [super layout]; self.sheen.frame = self.bounds; }
+@end
+
+// A band of light that sweeps across a view, for work happening in the background. Still when Reduce Motion is on.
+static TintLayerView *ShimmerOver(NSRect frame, CGFloat radius, NSColor *band) {
+    TintLayerView *v = [[TintLayerView alloc] initWithFrame:frame];
+    v.wantsLayer = YES;
+    v.layer.cornerRadius = radius; v.layer.masksToBounds = YES;
+    v.band = band;
+    CAGradientLayer *g = [CAGradientLayer layer];
+    g.frame = v.bounds;
+    g.startPoint = CGPointMake(0, 0.5); g.endPoint = CGPointMake(1, 0.5);
+    g.locations = @[@0, @0.5, @1];
+    [v.layer addSublayer:g];
+    v.sheen = g;
+    v.needsDisplay = YES;
+    if (ReduceMotion()) { g.opacity = 0; return v; }
+    CABasicAnimation *a = [CABasicAnimation animationWithKeyPath:@"locations"];
+    a.fromValue = @[@-0.6, @-0.3, @0];
+    a.toValue = @[@1, @1.3, @1.6];
+    a.duration = 1.7;
+    a.repeatCount = HUGE_VALF;
+    a.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+    [g addAnimation:a forKey:@"shimmer"];
+    return v;
+}
+
+// A soft glow that breathes, for a border or a dot.
+static void Breathe(CALayer *l, CGFloat from, CGFloat to, CFTimeInterval period) {
+    l.opacity = (float)to;
+    if (ReduceMotion()) return;
+    CABasicAnimation *a = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    a.fromValue = @(from); a.toValue = @(to);
+    a.duration = period / 2; a.autoreverses = YES; a.repeatCount = HUGE_VALF;
+    a.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+    [l addAnimation:a forKey:@"breathe"];
+}
+
+static NSView *PulseDot(NSColor *c, CGFloat size) {
+    TintLayerView *d = [[TintLayerView alloc] initWithFrame:NSMakeRect(0, 0, size, size)];
+    d.wantsLayer = YES;
+    d.fill = c;
+    d.layer.cornerRadius = size / 2;
+    d.needsDisplay = YES;
+    Breathe(d.layer, 0.25, 1, 1.4);
+    return d;
+}
+
+static NSView *GlowRing(NSRect frame, CGFloat radius, NSColor *c) {
+    TintLayerView *g = [[TintLayerView alloc] initWithFrame:frame];
+    g.wantsLayer = YES;
+    g.stroke = c;
+    g.layer.cornerRadius = radius;
+    g.layer.borderWidth = 1.5;
+    g.needsDisplay = YES;
+    Breathe(g.layer, 0.15, 0.75, 2.4);
+    return g;
+}
+
+static void RiseIn(NSArray<NSView *> *views) {
+#ifdef BOLO_PREVIEW
+    return;   // snapshots are taken before an animation would finish
+#endif
+    if (ReduceMotion()) return;
+    [views enumerateObjectsUsingBlock:^(NSView *v, NSUInteger i, BOOL *stop) {
+        NSRect to = v.frame;
+        v.alphaValue = 0;
+        [v setFrameOrigin:NSMakePoint(to.origin.x, to.origin.y + 12)];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MIN(i, 8) * 0.045 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
+                ctx.duration = 0.32;
+                ctx.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.2 :0.8 :0.2 :1];
+                v.animator.alphaValue = 1;
+                [v.animator setFrameOrigin:to.origin];
+            }];
+        });
+    }];
+}
 
 #pragma mark - Primary button
 
@@ -796,7 +972,9 @@ static NSArray<NSDictionary *> *ScanMeetingFolder(NSString *folder) {
         NSDictionary *info = BoloMeetingInfo(dir);   // a title you typed wins over Claude's
         if ([info[@"title"] isKindOfClass:[NSString class]] && [info[@"title"] length]) title = info[@"title"];
         NSString *folderName = [info[@"folder"] isKindOfClass:[NSString class]] ? info[@"folder"] : @"";
+        NSString *suggested = [info[@"suggestedFolder"] isKindOfClass:[NSString class]] && !folderName.length ? info[@"suggestedFolder"] : @"";
         [out addObject:@{@"dir": dir, @"date": when, @"app": app.length ? app : @"Notes", @"title": title, @"folder": folderName,
+                         @"suggestedFolder": suggested,
                          @"seconds": @(bytes > 44 ? (bytes - 44) / 32000.0 : 0)}];
     }
     return out;
@@ -835,12 +1013,14 @@ static FlippedView *RoleTag(NSString *type) {
     NSTextField *_title, *_banner, *_detailTitle, *_detailMeta, *_empty, *_modelLabel, *_askField;
     EmptyStateView *_emptyState;
     FlippedView *_bannerBox, *_detailBox, *_askBox, *_answerBox;
-    NSButton *_start, *_ask, *_askBtn;
+    NSButton *_start, *_ask, *_askBtn, *_phone;
     BlockButton *_copy, *_finder, *_regen, *_expandAll, *_trash, *_share, *_more, *_search, *_fold, *_prev, *_next, *_popout, *_folderChip;
     NSTextView *_notesView;
     NSTextField *_notesHint;
     NSUInteger _notesGen;
     NSPopUpButton *_folderFilter;
+    BlockButton *_organise;
+    BOOL _organising;
     NSArray<NSDictionary *> *_allMeetings;
     NSPopUpButton *_model, *_scope;
     NSScrollView *_listScroll, *_contentScroll;
@@ -852,7 +1032,19 @@ static FlippedView *RoleTag(NSString *type) {
     NSMutableDictionary *_summary;      // structured summary of the selected meeting, or nil
     NSString *_summaryPlain, *_transcript;
     NSMutableSet<NSString *> *_collapsedSections, *_openBullets;
+    NSMutableSet<NSString *> *_showDone;      // action groups with their done items open
+    NSDictionary<NSString *, NSString *> *_names;   // speaker names for the meeting on screen
+    NSString *_riseKey;
+    NSPopover *_namePopover;
+    AVAudioPlayer *_voicePlayer;
+    NSInteger _voicePlayGen;
+    BlockButton *_hearButton;
+    NSMapTable<NSString *, NSString *> *_linkLabels;   // name shown in the transcript -> its voice label
+    NSString *_brewState, *_brewSeen;   // recording / brewing / unprocessed, for a meeting with no notes yet
+    NSTimer *_brewTimer;
     BOOL _regenerating;
+    BOOL _outOfStep;   // the notes name voices the transcript no longer has
+    NSMutableSet<NSString *> *_autoRewrote;   // meetings already rewritten for that this session, so a failure never loops
     NSString *_regenError;
     // asking
     BOOL _asking;
@@ -867,6 +1059,9 @@ static FlippedView *RoleTag(NSString *type) {
         _openBullets = [NSMutableSet set];
         _title = Text(@"Notetaker", Display(34), Ink());
         _start = Primary(@"Start notes now", self, @selector(startPressed));
+        _phone = Secondary(@"Phone on speaker", self, @selector(phonePressed));
+        _phone.image = Symbol(@"iphone.gen3", 12, Ink());
+        _phone.toolTip = @"For a call on your phone: put it on speaker next to the Mac. Bolo records the room and works out which voice is you.";
         _ask = [NSButton checkboxWithTitle:@"Ask when a meeting starts" target:self action:@selector(askToggled)];
         _modelLabel = Text(@"Summaries by", Sans(13, NSFontWeightRegular), Muted());
         _model = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
@@ -960,6 +1155,11 @@ static FlippedView *RoleTag(NSString *type) {
         _folderFilter = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
         _folderFilter.font = Sans(12.5, NSFontWeightRegular);
         _folderFilter.target = self; _folderFilter.action = @selector(folderFilterPicked);
+        _organise = [BlockButton withTitle:@" Organise into folders" image:Symbol(@"sparkles", 11, Muted()) handler:^(BlockButton *b) { [weakSelf organisePressed]; }];
+        _organise.font = Sans(12, NSFontWeightMedium);
+        _organise.imagePosition = NSImageLeft;
+        _organise.contentTintColor = Muted();
+        _organise.toolTip = @"Claude suggests a folder for each meeting that isn't in one. You review the list before anything moves.";
         _copy.toolTip = @"Copy what this tab shows";
         _finder.toolTip = @"Show this meeting's files in Finder";
         _regen.toolTip = @"Write the notes again from the transcript";
@@ -973,13 +1173,15 @@ static FlippedView *RoleTag(NSString *type) {
         _textView.maxSize = NSMakeSize(CGFLOAT_MAX, CGFLOAT_MAX);
         _textView.textContainer.widthTracksTextView = YES;
         _textView.usesFindBar = YES;
+        _textView.delegate = (id<NSTextViewDelegate>)self;
+        _textView.linkTextAttributes = @{NSCursorAttributeName: NSCursor.pointingHandCursor};
         _textView.incrementalSearchingEnabled = YES;
         _contentScroll.findBarPosition = NSScrollViewFindBarPositionAboveContent;
         for (NSView *v in @[_detailTitle, _detailMeta, _tabs, _expandAll, _copy, _share, _more, _search, _fold, _prev, _next, _popout, _folderChip, _contentScroll]) [_detailBox addSubview:v];
 
         _empty = [NSTextField wrappingLabelWithString:@""];
         _empty.font = Sans(15, NSFontWeightRegular); _empty.textColor = Muted();
-        for (NSView *v in @[_title, _start, _ask, _modelLabel, _model, _bannerBox, _askBox, _answerBox, _folderFilter, _listScroll, _detailBox, _empty])
+        for (NSView *v in @[_title, _start, _phone, _ask, _modelLabel, _model, _bannerBox, _askBox, _answerBox, _folderFilter, _organise, _listScroll, _detailBox, _empty])
             [self addSubview:v];
     }
     return self;
@@ -989,6 +1191,10 @@ static FlippedView *RoleTag(NSString *type) {
 
 - (void)startPressed {
     if ([[_actions hubNotesState][@"running"] boolValue]) [_actions hubStopNotes]; else [_actions hubStartNotes];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 400 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ [self reload]; });
+}
+- (void)phonePressed {
+    [_actions hubStartRoomNotes];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 400 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ [self reload]; });
 }
 - (void)askToggled { [_actions hubSetMeetingDetection:_ask.state == NSControlStateValueOn]; }
@@ -1003,6 +1209,7 @@ static FlippedView *RoleTag(NSString *type) {
     NSDictionary *state = [_actions hubNotesState];
     BOOL running = [state[@"running"] boolValue];
     _start.title = running ? @"Stop notes" : @"Start notes now";
+    _phone.hidden = running;
     _ask.state = [_actions hubMeetingDetection] ? NSControlStateValueOn : NSControlStateValueOff;
     for (NSMenuItem *i in _model.itemArray) if ([i.representedObject isEqualToString:[_actions hubSummaryModel]]) [_model selectItem:i];
     _bannerBox.hidden = !running;
@@ -1010,8 +1217,10 @@ static FlippedView *RoleTag(NSString *type) {
         NSDateFormatter *hm = [NSDateFormatter new]; hm.dateFormat = @"h:mm a";
         NSMutableAttributedString *b = [[NSMutableAttributedString alloc] initWithString:@"●  "
                                                                               attributes:@{NSFontAttributeName: Sans(14, NSFontWeightMedium), NSForegroundColorAttributeName: NSColor.systemRedColor}];
-        [b appendAttributedString:[[NSAttributedString alloc] initWithString:[NSString stringWithFormat:@"Taking notes: %@, since %@. Bolo writes the summary when you stop.",
-                                                                              state[@"title"], [hm stringFromDate:state[@"start"]]]
+        BOOL room = [state[@"title"] isEqualToString:@"Phone on speaker"];
+        [b appendAttributedString:[[NSAttributedString alloc] initWithString:room
+            ? [NSString stringWithFormat:@"Taking notes from the room since %@. Keep the phone on speaker near the Mac.", [hm stringFromDate:state[@"start"]]]
+            : [NSString stringWithFormat:@"Taking notes: %@, since %@. Bolo writes the summary when you stop.", state[@"title"], [hm stringFromDate:state[@"start"]]]
                                                                   attributes:@{NSFontAttributeName: Sans(14, NSFontWeightMedium), NSForegroundColorAttributeName: Ink()}]];
         _banner.attributedStringValue = b;
     }
@@ -1024,6 +1233,10 @@ static FlippedView *RoleTag(NSString *type) {
     for (NSUInteger i = 0; i < _meetings.count; i++) if ([_meetings[i][@"dir"] isEqualToString:keepDir]) _selected = (NSInteger)i;
     [self rebuildList];
     [self loadMeeting];
+#ifdef BOLO_PREVIEW
+    if (getenv("BOLO_NOTES_TAB")) { _tabs.selectedSegment = atoi(getenv("BOLO_NOTES_TAB")); [self loadContent]; }
+    if (getenv("BOLO_NAME_SNAP") && [self current]) [self askNameFor:@(getenv("BOLO_NAME_WHO") ?: "Others 2") relativeTo:NSZeroRect ofView:self];
+#endif
     [self setFrameSize:self.frame.size];
 }
 
@@ -1047,6 +1260,24 @@ static FlippedView *RoleTag(NSString *type) {
         d.frame = NSMakeRect(16, 34, 240, 18);
         [item addSubview:t]; [item addSubview:d];
         NSString *type = BoloMeetingTypeInDir(m[@"dir"], m[@"app"]);
+        NSString *state = [self stateOf:m];
+        if (state.length) {
+            // Notes still on their way: say so where the tags would be, with a dot that breathes while work is happening.
+            BOOL live = ![state isEqualToString:@"unprocessed"];
+            NSString *label = [state isEqualToString:@"recording"] ? @"Recording" : live ? @"Writing notes" : @"Not transcribed";
+            FlippedView *pill = TagPill(label, live ? SaffronC(0.14) : Track(), live ? SaffronC(1) : Muted());
+            if (live) {
+                NSRect r = pill.frame; r.size.width += 12; pill.frame = r;
+                for (NSView *v in pill.subviews) [v setFrameOrigin:NSMakePoint(NSMinX(v.frame) + 12, NSMinY(v.frame))];
+                NSView *dot = PulseDot([state isEqualToString:@"recording"] ? RGB(0.89, 0.29, 0.24) : SaffronC(1), 7);
+                [dot setFrameOrigin:NSMakePoint(10, 6.5)];
+                [pill addSubview:dot];
+            }
+            [pill setFrameOrigin:NSMakePoint(16, 58)];
+            [item addSubview:pill];
+            [_listDoc addSubview:item];
+            continue;
+        }
         FlippedView *role = RoleTag(type);
         [role setFrameOrigin:NSMakePoint(16, 58)];
         [item addSubview:role];
@@ -1090,6 +1321,12 @@ static FlippedView *RoleTag(NSString *type) {
         _transcript = [[NSString stringWithContentsOfFile:[m[@"dir"] stringByAppendingPathComponent:@"transcript.md"]
                                                  encoding:NSUTF8StringEncoding error:nil] stringByReplacingOccurrencesOfString:@"**" withString:@""];
     }
+    _outOfStep = _summary && BoloNotesOutOfStep(_summaryPlain ?: [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:_summary options:0 error:nil] encoding:NSUTF8StringEncoding], _transcript);
+    if (_outOfStep && !_regenerating && m && ![_autoRewrote containsObject:m[@"dir"]]) {
+        if (!_autoRewrote) _autoRewrote = [NSMutableSet set];
+        [_autoRewrote addObject:m[@"dir"]];
+        [self regeneratePressed];
+    }
     [self loadContent];
 }
 
@@ -1115,11 +1352,20 @@ static FlippedView *RoleTag(NSString *type) {
         [_contentScroll.contentView scrollToPoint:NSZeroPoint];
         return;
     }
+    _brewState = nil;
+    NSString *state = [self stateOf:[self current]];
+    if (state.length && (!_summary || _outOfStep) && !(tab == 2 && _transcript.length)) {
+        _brewState = state;
+        _expandAll.hidden = YES;
+        [self watchBrewing];
+        return;   // built in layoutContent
+    }
+    [self watchBrewing];
     BOOL structured = _summary && tab != 2;
     _expandAll.hidden = !(structured && tab == 0);
     if (structured) return;   // built in layoutContent, because it depends on the width
     NSString *text;
-    if (tab == 2) text = _transcript.length ? BoloReadableTranscript(_transcript, [self othersName]) : @"The transcript isn't ready yet. Bolo writes it a minute or two after notes stop.";
+    if (tab == 2) text = _transcript.length ? BoloReadableTranscript(_transcript, [self speakerNames]) : @"The transcript isn't ready yet. Bolo writes it a minute or two after notes stop.";
     else if (_summaryPlain.length) {
         // Older summaries are Markdown; show them as plain text rather than with raw # and ** marks.
         NSString *plain = [_summaryPlain stringByReplacingOccurrencesOfString:@"**" withString:@""];
@@ -1130,6 +1376,7 @@ static FlippedView *RoleTag(NSString *type) {
     else text = _transcript.length ? @"No summary yet. Press Regenerate to write one from the transcript."
                                    : @"No summary yet. It appears after the meeting's transcript is ready.";
     _textView.string = text;
+    if (tab == 2 && _transcript.length) [self linkSpeakersInTranscript];
     _contentScroll.documentView = _textView;
     [_contentScroll.contentView scrollToPoint:NSZeroPoint];
 }
@@ -1165,7 +1412,7 @@ static FlippedView *RoleTag(NSString *type) {
         NSTextField *dot = Text(depth ? @"◦" : @"•", Sans(15, NSFontWeightBold), depth ? Muted() : SaffronC(1));
         dot.frame = NSMakeRect(indent, y - 1, 14, 20);
         [doc addSubview:dot];
-        NSString *text = b[@"text"];
+        NSString *text = BoloApplySpeakerNames(b[@"text"], _names);
         if (kids.count && !open) text = [text stringByAppendingFormat:@"   +%lu", (unsigned long)kids.count];
         NSTextField *t = Wrap(text, Sans(depth ? 14 : 14.5, NSFontWeightRegular), depth ? Muted() : Ink());
         CGFloat tw = w - indent - 16 - 76;
@@ -1213,7 +1460,7 @@ static FlippedView *RoleTag(NSString *type) {
     CGFloat bw = side ? (w - 14) / 2 : w;
     FlippedView *(^panel)(NSString *, NSArray *, BOOL) = ^FlippedView *(NSString *title, NSArray *items, BOOL actions) {
         FlippedView *p = [FlippedView new];
-        p.fill = Soft(); p.radius = 16;
+        p.fill = Card(); p.border = RaisedEdge(); p.radius = 18;
         CGFloat py = 14, iw = bw - 32;
         NSTextField *h = Text(title, Display(17), Ink());
         h.frame = NSMakeRect(16, py, iw, 24);
@@ -1242,7 +1489,7 @@ static FlippedView *RoleTag(NSString *type) {
             NSDictionary *attrs = done ? @{NSFontAttributeName: Sans(14, NSFontWeightRegular), NSForegroundColorAttributeName: Muted(), NSStrikethroughStyleAttributeName: @(NSUnderlineStyleSingle)}
                                        : @{NSFontAttributeName: Sans(14, NSFontWeightRegular), NSForegroundColorAttributeName: Ink()};
             NSTextField *t = Wrap(@"", Sans(14, NSFontWeightRegular), Ink());
-            t.attributedStringValue = [[NSAttributedString alloc] initWithString:it[@"text"] ?: @"" attributes:attrs];
+            t.attributedStringValue = [[NSAttributedString alloc] initWithString:BoloApplySpeakerNames(it[@"text"], _names) attributes:attrs];
             CGFloat tw = iw - 26 - 70, th = LabelHeight(t, tw);
             t.frame = NSMakeRect(42, py, tw, th);
             [p addSubview:t];
@@ -1251,7 +1498,7 @@ static FlippedView *RoleTag(NSString *type) {
             py += MAX(th, 20) + 4;
             if (actions) {
                 BOOL inferred = [it[@"kind"] isEqualToString:@"inferred"];
-                NSString *owner = [it[@"owner"] length] ? it[@"owner"] : @"Unassigned";
+                NSString *owner = [it[@"owner"] length] ? BoloApplySpeakerNames(it[@"owner"], _names) : @"Unassigned";
                 FlippedView *tag = TagPill(inferred ? [owner stringByAppendingString:@", inferred"] : owner,
                                           inferred || [owner isEqualToString:@"Unassigned"] ? Track() : CoolTint(),
                                           inferred || [owner isEqualToString:@"Unassigned"] ? Muted() : Indigo());
@@ -1317,79 +1564,235 @@ static FlippedView *RoleTag(NSString *type) {
     return y + h + 10;
 }
 
-- (FlippedView *)summaryDocWidth:(CGFloat)w height:(CGFloat *)hOut {
+- (FlippedView *)summaryDocWidth:(CGFloat)w0 height:(CGFloat *)hOut {
     FlippedView *doc = [FlippedView new];
-    CGFloat y = 6;
+    // Cards sit 8 pt in from the sides so their shadows aren't cut off by the scroll view.
+    CGFloat m = 8, w = w0 - 2 * m, y = 8;
     if ([_summary[@"overview"] length]) {
-        NSTextField *o = Wrap(_summary[@"overview"], Display(16.5), Ink());
-        CGFloat oh = LabelHeight(o, w);
-        o.frame = NSMakeRect(0, y, w, oh);
-        [doc addSubview:o];
-        y += oh + 22;
+        FlippedView *card = [self raisedCard];
+        FlippedView *bar = [FlippedView new]; bar.fill = SaffronC(1); bar.radius = 1.5; bar.flat = YES;
+        NSTextField *o = Wrap(BoloApplySpeakerNames(_summary[@"overview"], _names), Display(16.5), Ink());
+        CGFloat oh = LabelHeight(o, w - 52);
+        o.frame = NSMakeRect(32, 18, w - 52, oh);
+        bar.frame = NSMakeRect(18, 20, 3, MAX(oh - 4, 10));
+        [card addSubview:bar]; [card addSubview:o];
+        card.frame = NSMakeRect(m, y, w, oh + 36);
+        [doc addSubview:card];
+        y += oh + 36 + 16;
     }
-    y = [self addDecisionsAndActionsTo:doc y:y width:w];
+    FlippedView *pair = [FlippedView new];
+    CGFloat ph = [self addDecisionsAndActionsTo:pair y:0 width:w];
+    if (ph > 0) { pair.frame = NSMakeRect(m, y, w, ph); [doc addSubview:pair]; y += ph - 8; }
     NSArray *sections = _summary[@"sections"];
     for (NSUInteger i = 0; i < sections.count; i++) {
         NSString *key = [NSString stringWithFormat:@"s%lu", (unsigned long)i];
-        y = [self addSectionTitle:sections[i][@"heading"] key:key count:[sections[i][@"bullets"] count] to:doc y:y width:w];
-        if (![_collapsedSections containsObject:key]) y = [self addBullets:sections[i][@"bullets"] depth:0 key:key to:doc y:y width:w];
-        y += 14;
+        FlippedView *card = [self raisedCard];
+        FlippedView *inner = [FlippedView new];
+        CGFloat iy = [self addSectionTitle:sections[i][@"heading"] key:key count:[sections[i][@"bullets"] count] to:inner y:0 width:w - 32];
+        if (![_collapsedSections containsObject:key]) iy = [self addBullets:sections[i][@"bullets"] depth:0 key:key to:inner y:iy + 2 width:w - 32];
+        else iy -= 8;
+        inner.frame = NSMakeRect(16, 14, w - 32, iy);
+        [card addSubview:inner];
+        card.frame = NSMakeRect(m, y, w, iy + 24);
+        [doc addSubview:card];
+        y += iy + 24 + 14;
     }
-    y = [self addCoachingStripTo:doc y:y + 6 width:w];
-    *hOut = y + 10;
+    y = [self addCoachingStripTo:doc y:y + 4 width:w];
+    for (NSView *v in doc.subviews) if (NSMinX(v.frame) == 0 && NSWidth(v.frame) == w) [v setFrameOrigin:NSMakePoint(m, NSMinY(v.frame))];
+    *hOut = y + 16;
     return doc;
 }
 
-- (FlippedView *)actionsDocWidth:(CGFloat)w height:(CGFloat *)hOut {
+- (FlippedView *)raisedCard {
+    FlippedView *c = [FlippedView new];
+    c.fill = Card(); c.border = RaisedEdge(); c.radius = 18;
+    return c;
+}
+
+- (NSString *)actionGroupMode {
+    NSString *m = [NSUserDefaults.standardUserDefaults stringForKey:@"BoloActionGroup"];
+    return [@[@"person", @"when", @"topic", @"type"] containsObject:m] ? m : @"person";
+}
+
+- (void)actionGroupPicked:(NSSegmentedControl *)c {
+    [NSUserDefaults.standardUserDefaults setObject:@[@"person", @"when", @"topic", @"type"][(NSUInteger)c.selectedSegment] forKey:@"BoloActionGroup"];
+    _riseKey = nil;
+    [self layoutContent];
+}
+
+- (void)justMineToggled:(NSButton *)b {
+    [NSUserDefaults.standardUserDefaults setBool:b.state == NSControlStateValueOn forKey:@"BoloActionsJustMine"];
+    [self layoutContent];
+}
+
+// A speaker label ("Others 3") as a link: dotted underline, click to name them.
+- (BlockButton *)speakerLink:(NSString *)label font:(NSFont *)font color:(NSColor *)color {
+    __weak typeof(self) weakSelf = self;
+    NSString *shown = _names[label].length ? _names[label] : label;
+    BlockButton *b = [BlockButton withTitle:@"" image:nil handler:^(BlockButton *x) { [weakSelf askNameFor:label from:x]; }];
+    b.attributedTitle = [[NSAttributedString alloc] initWithString:shown attributes:@{NSFontAttributeName: font, NSForegroundColorAttributeName: color,
+        NSUnderlineStyleAttributeName: @(NSUnderlineStyleSingle | NSUnderlinePatternDot), NSUnderlineColorAttributeName: [color colorWithAlphaComponent:0.6]}];
+    b.toolTip = _names[label].length ? [NSString stringWithFormat:@"%@ (%@). Click to rename.", shown, label] : @"Click to say who this is";
+    [b sizeToFit];
+    return b;
+}
+
+- (FlippedView *)actionsDocWidth:(CGFloat)w0 height:(CGFloat *)hOut {
     FlippedView *doc = [FlippedView new];
-    CGFloat y = 6;
+    CGFloat m = 8, w = w0 - 2 * m, y = 6;
     NSArray *items = _summary[@"action_items"];
-    NSArray *groups = @[@[@"todo", @"To do", @"Someone explicitly took these on, or was asked to."],
-                        @[@"inferred", @"Inferred", @"Follow-ups the conversation implies, but nobody claimed yet."]];
-    for (NSArray *g in groups) {
-        NSUInteger count = 0;
-        for (NSDictionary *a in items) if ([a[@"kind"] isEqualToString:g[0]]) count++;
-        NSMutableAttributedString *h = [[NSMutableAttributedString alloc] initWithString:g[1]
-                                                                              attributes:@{NSFontAttributeName: Sans(16.5, NSFontWeightSemibold), NSForegroundColorAttributeName: Ink()}];
-        [h appendAttributedString:[[NSAttributedString alloc] initWithString:[NSString stringWithFormat:@"   %lu", (unsigned long)count]
-                                                                  attributes:@{NSFontAttributeName: Sans(13, NSFontWeightMedium), NSForegroundColorAttributeName: Muted()}]];
-        NSTextField *ht = [NSTextField labelWithAttributedString:h];
-        ht.frame = NSMakeRect(0, y, w, 24);
-        NSTextField *sub = Text(g[2], Sans(12.5, NSFontWeightRegular), Muted());
-        sub.frame = NSMakeRect(0, y + 25, w, 18);
-        [doc addSubview:ht]; [doc addSubview:sub];
-        y += 54;
-        if (!count) {
-            NSTextField *none = Text(@"None", Sans(14, NSFontWeightRegular), Muted());
-            none.frame = NSMakeRect(28, y, 200, 20);
-            [doc addSubview:none];
-            y += 34;
-            continue;
+    NSString *mode = [self actionGroupMode];
+    BOOL justMine = [NSUserDefaults.standardUserDefaults boolForKey:@"BoloActionsJustMine"];
+
+    NSTextField *by = Text(@"Group by", Sans(12.5, NSFontWeightMedium), Muted());
+    by.frame = NSMakeRect(m, y + 5, 64, 18);
+    NSSegmentedControl *seg = [NSSegmentedControl segmentedControlWithLabels:@[@"Person", @"When", @"Topic", @"Type"] trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                                     target:self action:@selector(actionGroupPicked:)];
+    seg.selectedSegment = (NSInteger)[@[@"person", @"when", @"topic", @"type"] indexOfObject:mode];
+    seg.font = Sans(12.5, NSFontWeightMedium);
+    [seg sizeToFit];
+    seg.frame = NSMakeRect(m + 66, y, seg.frame.size.width, 26);
+    NSButton *mine = [NSButton checkboxWithTitle:@"Just mine" target:self action:@selector(justMineToggled:)];
+    mine.font = Sans(12.5, NSFontWeightMedium);
+    mine.state = justMine ? NSControlStateValueOn : NSControlStateValueOff;
+    [mine sizeToFit];
+    mine.frame = NSMakeRect(m + w - mine.frame.size.width, y + 3, mine.frame.size.width, 20);
+    [doc addSubview:by]; [doc addSubview:seg]; [doc addSubview:mine];
+    y += 40;
+
+    // Notes written before deadlines and topics were picked up have neither, so say how to get them.
+    BOOL hasDue = NO, hasTopic = NO;
+    for (NSDictionary *a in items) { if ([a[@"due_date"] length] || [a[@"due"] length]) hasDue = YES; if ([a[@"topic"] length]) hasTopic = YES; }
+    if (items.count && (([mode isEqualToString:@"when"] && !hasDue && ![_summary[@"action_items"][0] objectForKey:@"due"]) ||
+                        ([mode isEqualToString:@"topic"] && !hasTopic))) {
+        NSTextField *hint = Wrap(@"These notes were written before Bolo picked up deadlines and topics. Write the notes again to sort them this way.",
+                                 Sans(13, NSFontWeightRegular), Muted());
+        CGFloat hh = LabelHeight(hint, w - 190);
+        hint.frame = NSMakeRect(m, y, w - 190, hh);
+        __weak typeof(self) weakSelf = self;
+        BlockButton *again = [BlockButton withTitle:@"Write the notes again" image:Symbol(@"arrow.clockwise", 11, Ink())
+                                            handler:^(BlockButton *x) { [weakSelf regeneratePressed]; }];
+        again.font = Sans(12.5, NSFontWeightSemibold);
+        again.imagePosition = NSImageLeft;
+        again.frame = NSMakeRect(m + w - 176, y - 2, 176, 24);
+        [doc addSubview:hint]; [doc addSubview:again];
+        y += MAX(hh, 22) + 16;
+    }
+
+    NSMutableArray *topics = [NSMutableArray array];
+    for (NSDictionary *sec in _summary[@"sections"]) if ([sec[@"heading"] length]) [topics addObject:sec[@"heading"]];
+    NSArray *groups = BoloActionGroups(items, mode, [NSDate date], topics, _names, justMine);
+    if (!groups.count) {
+        NSTextField *none = Text(justMine ? @"Nothing here is yours." : @"No action items in this meeting.", Sans(14, NSFontWeightRegular), Muted());
+        none.frame = NSMakeRect(m + 4, y, w, 20);
+        [doc addSubview:none];
+        y += 34;
+    }
+    __weak typeof(self) weakSelf = self;
+    for (NSDictionary *g in groups) {
+        FlippedView *card = [self raisedCard];
+        CGFloat cy = 16, iw = w - 36;
+        NSArray<NSNumber *> *idx = g[@"items"];
+        NSMutableArray *open = [NSMutableArray array], *done = [NSMutableArray array];
+        for (NSNumber *n in idx) [([items[n.unsignedIntegerValue][@"done"] boolValue] ? done : open) addObject:n];
+        NSString *title = g[@"title"];
+        // In "Person", a voice nobody has named yet is a link: click it to say who it is.
+        NSString *voiceLabel = nil;
+        for (NSString *k in _names) if ([_names[k] isEqualToString:title]) voiceLabel = k;
+        if (!voiceLabel && [title hasPrefix:@"Others"]) voiceLabel = title;
+        CGFloat hx = 18;
+        if ([mode isEqualToString:@"person"] && voiceLabel) {
+            BlockButton *link = [self speakerLink:voiceLabel font:Sans(16.5, NSFontWeightSemibold) color:Ink()];
+            link.frame = NSMakeRect(hx - 2, cy, link.frame.size.width + 4, 24);
+            [card addSubview:link];
+            hx += link.frame.size.width + 6;
+        } else {
+            NSTextField *ht = Text(title, Sans(16.5, NSFontWeightSemibold), Ink());
+            [ht sizeToFit];
+            ht.frame = NSMakeRect(hx, cy + 1, MIN(ht.frame.size.width + 4, iw - 60), 24);
+            [card addSubview:ht];
+            hx += ht.frame.size.width + 6;
         }
-        for (NSUInteger i = 0; i < items.count; i++) {
+        NSTextField *count = Text([NSString stringWithFormat:@"%lu", (unsigned long)open.count], Sans(13, NSFontWeightMedium), Muted());
+        count.frame = NSMakeRect(hx + 4, cy + 4, 60, 18);
+        [card addSubview:count];
+        cy += 30;
+        if ([g[@"sub"] length]) {
+            NSTextField *sub = Text(g[@"sub"], Sans(12.5, NSFontWeightRegular), Muted());
+            sub.frame = NSMakeRect(18, cy - 4, iw, 18);
+            [card addSubview:sub];
+            cy += 20;
+        }
+        BOOL showDone = [_showDone containsObject:[mode stringByAppendingString:title]];
+        NSMutableArray *rows = [open mutableCopy];
+        if (showDone) [rows addObjectsFromArray:done];
+        for (NSNumber *n in rows) {
+            NSUInteger i = n.unsignedIntegerValue;
             NSDictionary *a = items[i];
-            if (![a[@"kind"] isEqualToString:g[0]]) continue;
-            BOOL done = [a[@"done"] boolValue];
+            BOOL isDone = [a[@"done"] boolValue];
             NSButton *box = [NSButton checkboxWithTitle:@"" target:self action:@selector(actionToggled:)];
             box.tag = (NSInteger)i;
-            box.state = done ? NSControlStateValueOn : NSControlStateValueOff;
-            box.frame = NSMakeRect(2, y + 1, 20, 20);
-            NSDictionary *attrs = done ? @{NSFontAttributeName: Sans(14.5, NSFontWeightRegular), NSForegroundColorAttributeName: Muted(),
-                                           NSStrikethroughStyleAttributeName: @(NSUnderlineStyleSingle)}
-                                       : @{NSFontAttributeName: Sans(14.5, NSFontWeightRegular), NSForegroundColorAttributeName: Ink()};
+            box.state = isDone ? NSControlStateValueOn : NSControlStateValueOff;
+            box.frame = NSMakeRect(16, cy + 1, 20, 20);
+            NSDictionary *attrs = isDone ? @{NSFontAttributeName: Sans(14.5, NSFontWeightRegular), NSForegroundColorAttributeName: Muted(),
+                                             NSStrikethroughStyleAttributeName: @(NSUnderlineStyleSingle)}
+                                         : @{NSFontAttributeName: Sans(14.5, NSFontWeightRegular), NSForegroundColorAttributeName: Ink()};
             NSTextField *t = Wrap(@"", Sans(14.5, NSFontWeightRegular), Ink());
-            t.attributedStringValue = [[NSAttributedString alloc] initWithString:a[@"text"] attributes:attrs];
-            CGFloat tw = w - 28 - 80;
-            CGFloat th = LabelHeight(t, tw);
-            t.frame = NSMakeRect(28, y, tw, th);
-            NSTextField *owner = Text([NSString stringWithFormat:@"%@", a[@"owner"]], Sans(12.5, NSFontWeightMedium), Muted());
-            owner.frame = NSMakeRect(28, y + th + 2, tw, 17);
-            [doc addSubview:box]; [doc addSubview:t]; [doc addSubview:owner];
+            t.attributedStringValue = [[NSAttributedString alloc] initWithString:BoloApplySpeakerNames(a[@"text"], _names) attributes:attrs];
+            CGFloat tw = iw - 28 - 76, th = LabelHeight(t, tw);
+            t.frame = NSMakeRect(44, cy, tw, th);
+            [card addSubview:box]; [card addSubview:t];
             BlockButton *src = [self sourceButton:a[@"at"]];
-            if (src) { src.frame = NSMakeRect(w - 72, y, 72, 20); [doc addSubview:src]; }
-            y += th + 30;
+            if (src) { src.frame = NSMakeRect(w - 18 - 72, cy, 72, 20); [card addSubview:src]; }
+            // Under the task: who (unless the group already says), when it's due, and whether it was only implied.
+            CGFloat mx = 44, my = cy + th + 3;
+            NSString *owner = a[@"owner"] ?: @"Unassigned";
+            if (![mode isEqualToString:@"person"]) {
+                if ([owner hasPrefix:@"Others"]) {
+                    BlockButton *link = [self speakerLink:owner font:Sans(12.5, NSFontWeightMedium) color:SaffronC(1)];
+                    link.frame = NSMakeRect(mx - 2, my - 1, link.frame.size.width + 4, 18);
+                    [card addSubview:link];
+                    mx += link.frame.size.width + 10;
+                } else {
+                    NSTextField *o = Text([owner isEqualToString:@"Unassigned"] ? @"Nobody yet" : owner, Sans(12.5, NSFontWeightMedium), Muted());
+                    [o sizeToFit];
+                    o.frame = NSMakeRect(mx, my, o.frame.size.width + 2, 17);
+                    [card addSubview:o];
+                    mx += o.frame.size.width + 10;
+                }
+            }
+            NSMutableArray *bits = [NSMutableArray array];
+            if ([a[@"due"] length] && ![mode isEqualToString:@"when"]) [bits addObject:a[@"due"]];
+            else if ([a[@"due"] length]) [bits addObject:a[@"due"]];
+            if ([a[@"kind"] isEqualToString:@"inferred"] && ![mode isEqualToString:@"type"]) [bits addObject:@"implied, not claimed"];
+            if (bits.count) {
+                NSTextField *meta = Text([bits componentsJoinedByString:@"  \u00b7  "], Sans(12.5, NSFontWeightRegular), Muted());
+                meta.frame = NSMakeRect(mx, my, iw - mx, 17);
+                [card addSubview:meta];
+            }
+            BOOL hasMeta = bits.count || ![mode isEqualToString:@"person"];
+            cy += th + (hasMeta ? 28 : 12);
         }
-        y += 14;
+        if (done.count) {
+            NSString *key = [mode stringByAppendingString:title];
+            BlockButton *fold = [BlockButton withTitle:showDone ? @" Hide done" : [NSString stringWithFormat:@" %lu done", (unsigned long)done.count]
+                                                 image:Symbol(showDone ? @"chevron.up" : @"checkmark.circle", 11, Muted()) handler:^(BlockButton *x) {
+                typeof(self) me = weakSelf;
+                if (!me) return;
+                if ([me->_showDone containsObject:key]) [me->_showDone removeObject:key]; else [me->_showDone addObject:key];
+                [me layoutContent];
+            }];
+            fold.font = Sans(12.5, NSFontWeightMedium);
+            fold.contentTintColor = Muted();
+            fold.imagePosition = NSImageLeft;
+            [fold sizeToFit];
+            fold.frame = NSMakeRect(40, cy, fold.frame.size.width + 8, 22);
+            [card addSubview:fold];
+            cy += 28;
+        } else if (!rows.count) cy += 4;
+        card.frame = NSMakeRect(m, y, w, cy + 8);
+        [doc addSubview:card];
+        y += cy + 8 + 14;
     }
     *hOut = y + 10;
     return doc;
@@ -1399,6 +1802,15 @@ static FlippedView *RoleTag(NSString *type) {
 - (void)layoutContent {
     NSInteger tab = _tabs.selectedSegment;
     CGFloat w = _contentScroll.contentSize.width - 6;
+    _names = [self speakerNames];
+    if (!_showDone) _showDone = [NSMutableSet set];
+    if (_brewState) {
+        CGFloat h = 0;
+        FlippedView *doc = [self brewDocWidth:w height:&h];
+        doc.frame = NSMakeRect(0, 0, w, MAX(h, _contentScroll.contentSize.height));
+        _contentScroll.documentView = doc;
+        return;
+    }
     if (_summary && (tab == 0 || tab == 1)) {
         NSPoint keep = _contentScroll.contentView.bounds.origin;
         CGFloat h = 0;
@@ -1407,6 +1819,14 @@ static FlippedView *RoleTag(NSString *type) {
         BOOL same = [_contentScroll.documentView isKindOfClass:[FlippedView class]];
         _contentScroll.documentView = doc;
         if (same) [_contentScroll.contentView scrollToPoint:keep];
+        // The cards rise in when a meeting or tab is first shown, not every time something folds or the window resizes.
+        NSString *key = [NSString stringWithFormat:@"%@|%ld|%@", [self current][@"dir"], (long)tab, tab == 1 ? [self actionGroupMode] : @""];
+        if (![key isEqualToString:_riseKey]) {
+            _riseKey = key;
+            NSMutableArray *cards = [NSMutableArray array];
+            for (NSView *v in doc.subviews) if ([v isKindOfClass:[FlippedView class]] && NSHeight(v.frame) > 30) [cards addObject:v];
+            RiseIn(cards);
+        }
     } else if (tab == 3) {
         _notesView.frame = NSMakeRect(0, 0, w, MAX(_notesView.frame.size.height, _contentScroll.contentSize.height));
         _notesView.minSize = NSMakeSize(0, _contentScroll.contentSize.height);
@@ -1421,6 +1841,183 @@ static FlippedView *RoleTag(NSString *type) {
         [_textView.layoutManager ensureLayoutForTextContainer:_textView.textContainer];
         [_textView sizeToFit];
     }
+}
+
+#pragma mark Notes on their way
+
+// "recording" while the call is still going, "brewing" while Bolo turns it into notes, "unprocessed" when
+// the audio is saved but was never transcribed, and "" once the notes exist.
+- (NSString *)stateOf:(NSDictionary *)m {
+    if (!m) return @"";
+#ifdef BOLO_PREVIEW
+    if (getenv("BOLO_FAKE_STATE") && [m[@"dir"] isEqualToString:_meetings.firstObject[@"dir"]]) return @(getenv("BOLO_FAKE_STATE"));
+#endif
+    NSDictionary *ns = [_actions hubNotesState];
+    if ([ns[@"running"] boolValue] && [ns[@"dir"] length] && [[ns[@"dir"] stringByStandardizingPath] isEqualToString:[m[@"dir"] stringByStandardizingPath]])
+        return @"recording";
+    NSDictionary *info = BoloMeetingInfo(m[@"dir"]);
+    if ([info[@"stage"] isKindOfClass:[NSString class]] && [info[@"stagePid"] intValue] == getpid()) return @"brewing";
+    if (![[NSFileManager defaultManager] fileExistsAtPath:[m[@"dir"] stringByAppendingPathComponent:@"transcript.md"]] && [m[@"seconds"] doubleValue] >= 2)
+        return @"unprocessed";
+    return @"";
+}
+
+// While notes are being made, look every two seconds and refresh the page as each part lands.
+- (void)watchBrewing {
+    BOOL live = [_brewState isEqualToString:@"brewing"] || [_brewState isEqualToString:@"recording"];
+    for (NSDictionary *m in _meetings) if (!live && [[self stateOf:m] isEqualToString:@"brewing"]) live = YES;
+    if (!live) { [_brewTimer invalidate]; _brewTimer = nil; return; }
+    if (_brewTimer) return;
+    __weak typeof(self) weakSelf = self;
+    _brewTimer = [NSTimer scheduledTimerWithTimeInterval:2 repeats:YES block:^(NSTimer *t) {
+        typeof(self) me = weakSelf;
+        if (!me || !me.window) { [t invalidate]; if (me) me->_brewTimer = nil; return; }
+        [me checkBrewing];
+    }];
+}
+
+- (NSString *)brewFingerprint {
+    NSMutableString *f = [NSMutableString string];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSDictionary *m in _meetings) {
+        NSDictionary *info = BoloMeetingInfo(m[@"dir"]);
+        [f appendFormat:@"%@|%@|%d|%d;", [self stateOf:m], info[@"stage"] ?: @"",
+            [fm fileExistsAtPath:[m[@"dir"] stringByAppendingPathComponent:@"transcript.md"]],
+            [fm fileExistsAtPath:[m[@"dir"] stringByAppendingPathComponent:@"summary.json"]]];
+    }
+    return f;
+}
+
+- (void)checkBrewing {
+    NSString *now = [self brewFingerprint];
+    if (_brewSeen && [now isEqualToString:_brewSeen]) return;
+    BOOL first = _brewSeen == nil;
+    _brewSeen = now;
+    if (first) return;
+    [_brewTimer invalidate]; _brewTimer = nil;
+    _riseKey = nil;   // the finished notes rise in, like a page opening
+    [self reload];
+}
+
+- (FlippedView *)brewStep:(NSString *)title state:(NSInteger)st width:(CGFloat)w {
+    // st: 0 waiting, 1 under way, 2 done
+    FlippedView *row = [FlippedView new];
+    row.frame = NSMakeRect(0, 0, w, 26);
+    if (st == 1) {
+        NSProgressIndicator *spin = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(1, 4, 16, 16)];
+        spin.style = NSProgressIndicatorStyleSpinning;
+        spin.controlSize = NSControlSizeSmall;
+        [spin startAnimation:nil];
+        [row addSubview:spin];
+    } else {
+        NSImageView *icon = [NSImageView imageViewWithImage:Symbol(st == 2 ? @"checkmark.circle.fill" : @"circle", 15, st == 2 ? GoodInk() : Muted())];
+        icon.frame = NSMakeRect(0, 3, 18, 18);
+        [row addSubview:icon];
+    }
+    NSTextField *t = Text(title, Sans(14.5, st == 1 ? NSFontWeightSemibold : NSFontWeightRegular), st == 0 ? Muted() : Ink());
+    t.frame = NSMakeRect(30, 3, w - 30, 20);
+    [row addSubview:t];
+    return row;
+}
+
+- (void)transcribeNowPressed {
+    NSDictionary *m = [self current];
+    if (!m) return;
+    [_actions hubTranscribeMeetingInDir:m[@"dir"]];
+    _brewSeen = nil;
+    [self reload];
+}
+
+- (FlippedView *)brewDocWidth:(CGFloat)w0 height:(CGFloat *)hOut {
+    FlippedView *doc = [FlippedView new];
+    CGFloat m = 8, w = w0 - 2 * m, y = 8;
+    NSDictionary *cur = [self current];
+    NSDictionary *info = BoloMeetingInfo(cur[@"dir"]);
+    NSString *stage = [info[@"stage"] isKindOfClass:[NSString class]] ? info[@"stage"] : @"transcript";
+#ifdef BOLO_PREVIEW
+    if (getenv("BOLO_FAKE_STAGE")) stage = @(getenv("BOLO_FAKE_STAGE"));
+#endif
+    BOOL brewing = [_brewState isEqualToString:@"brewing"], recording = [_brewState isEqualToString:@"recording"];
+    FlippedView *card = [self raisedCard];
+    CGFloat cy = 24, iw = w - 56;
+
+    NSString *head = recording ? @"Listening to the call" : brewing ? @"Brewing your notes" : @"This recording hasn't been turned into notes";
+    NSString *body = recording ? @"Bolo is recording both sides. Most of the transcript is written while the call goes on, so notes follow soon after it ends."
+                   : brewing ? @"The call is safely recorded. Bolo is working through it now, and this page fills itself in when each part is ready."
+                   : [NSString stringWithFormat:@"Bolo saved %@ of audio but stopped before transcribing it. Nothing is lost: it can still be turned into notes.",
+                      MeetingLength([cur[@"seconds"] doubleValue])];
+    if (brewing || recording) {
+        NSView *dot = PulseDot(recording ? RGB(0.89, 0.29, 0.24) : SaffronC(1), 10);
+        [dot setFrameOrigin:NSMakePoint(28, cy + 9)];
+        [card addSubview:dot];
+    }
+    NSTextField *ht = Text(head, Display(21), Ink());
+    ht.frame = NSMakeRect(brewing || recording ? 48 : 28, cy, iw - 20, 28);
+    [card addSubview:ht];
+    cy += 36;
+    NSTextField *bt = Wrap(body, Sans(14.5, NSFontWeightRegular), Muted());
+    CGFloat bh = LabelHeight(bt, iw);
+    bt.frame = NSMakeRect(28, cy, iw, bh);
+    [card addSubview:bt];
+    cy += bh + 18;
+
+    if (brewing) {
+        NSString *type = BoloMeetingTypeInDir(cur[@"dir"], cur[@"app"]);
+        BOOL coached = BoloMeetingTypeIsCoached(type);
+        BOOL onNotes = [stage isEqualToString:@"notes"];
+        FlippedView *s1 = [self brewStep:@"Finishing the transcript and telling voices apart" state:onNotes ? 2 : 1 width:iw];
+        FlippedView *s2 = [self brewStep:coached ? @"Writing the summary, action items and coaching" : @"Writing the summary and action items" state:onNotes ? 1 : 0 width:iw];
+        [s1 setFrameOrigin:NSMakePoint(28, cy)]; cy += 32;
+        [s2 setFrameOrigin:NSMakePoint(28, cy)]; cy += 32;
+        [card addSubview:s1]; [card addSubview:s2];
+        double at = [info[@"stageAt"] doubleValue];
+        if (at > 0) {
+            int secs = (int)MAX(0, [NSDate date].timeIntervalSince1970 - at);
+            NSTextField *since = Text(secs < 60 ? @"This step started a few seconds ago" : [NSString stringWithFormat:@"This step started %d min ago", secs / 60],
+                                      Sans(12.5, NSFontWeightRegular), Muted());
+            since.frame = NSMakeRect(28, cy + 2, iw, 17);
+            [card addSubview:since];
+            cy += 24;
+        }
+        cy += 6;
+    } else if (!recording) {
+        PrimaryButton *go = Primary(@"Transcribe now", self, @selector(transcribeNowPressed));
+        go.image = Symbol(@"waveform", 13, OnAccent());
+        go.frame = NSMakeRect(28, cy, 172, 36);
+        [card addSubview:go];
+        cy += 50;
+    }
+    card.frame = NSMakeRect(m, y, w, cy);
+    [doc addSubview:card];
+    if (brewing || recording) {
+        // The glow around the card, so it reads as busy at a glance.
+        [doc addSubview:GlowRing(card.frame, 18, recording ? RGB(0.89, 0.29, 0.24) : SaffronC(1))];
+        [doc addSubview:ShimmerOver(card.frame, 18, SaffronC(0.09))];
+    }
+    y += cy + 18;
+
+    if (brewing || recording) {
+        // Grey placeholders in the shape of the notes to come.
+        NSArray *widths = @[@[@0.92, @0.85, @0.55], @[@0.4, @0.8, @0.7, @0.6], @[@0.35, @0.9, @0.75]];
+        for (NSArray *lines in widths) {
+            FlippedView *sk = [self raisedCard];
+            CGFloat sy = 22;
+            for (NSUInteger i = 0; i < lines.count; i++) {
+                FlippedView *bar = [FlippedView new];
+                bar.fill = Soft(); bar.radius = 6; bar.flat = YES;
+                CGFloat bw = (w - 56) * [lines[i] doubleValue];
+                bar.frame = NSMakeRect(28, sy, bw, i == 0 && lines.count > 3 ? 16 : 12);
+                [sk addSubview:bar];
+                sy += i == 0 && lines.count > 3 ? 30 : 24;
+            }
+            sk.frame = NSMakeRect(m, y, w, sy + 12);
+            [doc addSubview:sk];
+            [doc addSubview:ShimmerOver(sk.frame, 18, Dyn([NSColor colorWithWhite:1 alpha:0.6], [NSColor colorWithWhite:1 alpha:0.06]))];
+            y += sy + 12 + 14;
+        }
+    }
+    *hOut = y + 10;
+    return doc;
 }
 
 - (void)toggle:(NSString *)key inSet:(NSString *)which {
@@ -1495,7 +2092,7 @@ static FlippedView *RoleTag(NSString *type) {
 - (void)copyPressed {
     NSInteger tab = _tabs.selectedSegment;
     NSString *text = nil;
-    if (tab == 2) text = BoloReadableTranscript(_transcript, [self othersName]);
+    if (tab == 2) text = BoloReadableTranscript(_transcript, [self speakerNames]);
     else if (tab == 3) text = _notesView.string;
     else if (!_summary) text = _summaryPlain;
     else if (tab == 0) text = BoloSummaryMarkdown(_summary);
@@ -1554,6 +2151,317 @@ static FlippedView *RoleTag(NSString *type) {
     return [n isKindOfClass:[NSString class]] ? n : @"";
 }
 
+- (NSDictionary *)speakerNames { NSDictionary *m = [self current]; return m ? BoloSpeakerNames(BoloMeetingInfo(m[@"dir"])) : @{}; }
+
+// "Others 1", "Others 2"... in this transcript, when Bolo told the other side's voices apart.
+- (NSArray<NSString *> *)voiceLabels {
+    NSMutableOrderedSet *set = [NSMutableOrderedSet orderedSet];
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"(?m)^(?:\\*\\*)?\\[\\d\\d:\\d\\d:\\d\\d\\] (Others \\d+):" options:0 error:nil];
+    for (NSTextCheckingResult *r in [re matchesInString:_transcript ?: @"" options:0 range:NSMakeRange(0, _transcript.length)])
+        [set addObject:[_transcript substringWithRange:[r rangeAtIndex:1]]];
+    return [set.array sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+}
+
+// Each voice keeps one colour everywhere it appears: transcript names, the voice card, its underline.
+static NSColor *VoiceTint(NSString *label) {
+    NSArray<NSColor *> *tints = @[SaffronC(1), Dyn(RGB(0.15, 0.50, 0.38), RGB(0.45, 0.85, 0.65)), Dyn(RGB(0.25, 0.42, 0.85), RGB(0.55, 0.68, 1.0)),
+                                  Dyn(RGB(0.58, 0.32, 0.72), RGB(0.80, 0.62, 0.95)), Dyn(RGB(0.78, 0.36, 0.28), RGB(0.98, 0.62, 0.52)), Dyn(RGB(0.15, 0.52, 0.66), RGB(0.45, 0.80, 0.92))];
+    NSInteger n = MAX(1, [[label stringByReplacingOccurrencesOfString:@"Others" withString:@""] integerValue]);
+    return tints[(NSUInteger)(n - 1) % tints.count];
+}
+
+// Speaker names in the transcript ("Others 3:" or the name you gave them) become links that open the naming card.
+- (void)linkSpeakersInTranscript {
+    NSDictionary *names = [self speakerNames];
+    _linkLabels = [NSMapTable strongToStrongObjectsMapTable];
+    for (NSString *label in [self voiceLabels]) [_linkLabels setObject:label forKey:[names[label] length] ? names[label] : label];
+    if (!_linkLabels.count) return;
+    NSTextStorage *ts = _textView.textStorage;
+    NSString *str = ts.string;
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"(?m)^\\[\\d\\d:\\d\\d:\\d\\d\\] ([^:\\n]+):" options:0 error:nil];
+    [ts beginEditing];
+    for (NSTextCheckingResult *r in [re matchesInString:str options:0 range:NSMakeRange(0, str.length)]) {
+        NSRange nr = [r rangeAtIndex:1];
+        NSString *label = [_linkLabels objectForKey:[str substringWithRange:nr]];
+        if (!label) continue;
+        NSColor *c = VoiceTint(label);
+        [ts addAttributes:@{NSToolTipAttributeName: @"Click to hear this voice and name it", NSLinkAttributeName: [@"bolo-voice:" stringByAppendingString:[label stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLPathAllowedCharacterSet]],
+                            NSForegroundColorAttributeName: c, NSFontAttributeName: Sans(14.5, NSFontWeightSemibold),
+                            NSUnderlineStyleAttributeName: @(NSUnderlineStyleSingle | NSUnderlinePatternDot), NSUnderlineColorAttributeName: [c colorWithAlphaComponent:0.6]}
+                    range:nr];
+    }
+    [ts endEditing];
+}
+
+- (BOOL)textView:(NSTextView *)tv clickedOnLink:(id)link atIndex:(NSUInteger)charIndex {
+    NSString *s = [link isKindOfClass:[NSURL class]] ? [link absoluteString] : link;
+    if (tv != _textView || ![s hasPrefix:@"bolo-voice:"]) return NO;
+    NSString *label = [[s substringFromIndex:11] stringByRemovingPercentEncoding];
+    NSRange glyphs = [tv.layoutManager glyphRangeForCharacterRange:NSMakeRange(charIndex, 1) actualCharacterRange:NULL];
+    NSRect r = [tv.layoutManager boundingRectForGlyphRange:glyphs inTextContainer:tv.textContainer];
+    r = NSOffsetRect(r, tv.textContainerOrigin.x, tv.textContainerOrigin.y);
+    [self askNameFor:label relativeTo:r ofView:tv];
+    return YES;
+}
+
+- (void)askNameFor:(NSString *)label from:(NSView *)anchor { [self askNameFor:label relativeTo:anchor.bounds ofView:anchor]; }
+
+// Names you've given people in other meetings, most used first: likely the same people again.
+- (NSArray<NSString *> *)knownNames {
+    NSCountedSet *seen = [NSCountedSet set];
+    for (NSDictionary *m in _allMeetings ?: _meetings) {
+        NSDictionary *n = BoloSpeakerNames(BoloMeetingInfo(m[@"dir"]));
+        for (NSString *k in n) [seen addObject:n[k]];
+    }
+    return [seen.allObjects sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        NSUInteger ca = [seen countForObject:a], cb = [seen countForObject:b];
+        return ca != cb ? (ca > cb ? NSOrderedAscending : NSOrderedDescending) : [a localizedCaseInsensitiveCompare:b];
+    }];
+}
+
+// What this voice did in the call, from segments.json: how long they spoke, their share of all talk,
+// and their longest line with where it sits in the other side's recording.
+- (NSDictionary *)voiceStats:(NSString *)label {
+    NSDictionary *m = [self current];
+    NSData *js = m ? [NSData dataWithContentsOfFile:[m[@"dir"] stringByAppendingPathComponent:@"segments.json"]] : nil;
+    NSArray *segs = js ? [NSJSONSerialization JSONObjectWithData:js options:0 error:nil] : nil;
+    if (![segs isKindOfClass:[NSArray class]]) return @{};
+    NSInteger want = [label isEqualToString:@"Others"] ? 0 : [[label stringByReplacingOccurrencesOfString:@"Others" withString:@""] integerValue];
+    double all = 0, mine = 0, bestLen = 0, bestStart = 0;
+    NSString *best = nil;
+    for (NSDictionary *g in segs) {
+        if (![g isKindOfClass:[NSDictionary class]]) continue;
+        double d = MAX(0, [g[@"end"] doubleValue] - [g[@"start"] doubleValue]);
+        all += d;
+        if (![g[@"speaker"] isEqual:@"Others"] || (want && [g[@"voice"] integerValue] != want)) continue;
+        mine += d;
+        NSString *t = [g[@"text"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        // The longest line that still reads as one thought, so the quote doesn't need cutting.
+        double score = t.length <= 160 ? t.length : 160 - (t.length - 160) * 0.2;
+        if (score > bestLen) { bestLen = score; best = t; bestStart = [g[@"start"] doubleValue]; }
+    }
+    double offset = [BoloMeetingInfo(m[@"dir"])[@"othersOffsetMs"] doubleValue];
+    return @{@"seconds": @(mine / 1000), @"share": @(all > 0 ? mine / all : 0), @"quote": best ?: @"",
+             @"at": @(bestStart / 1000), @"audioAt": @(MAX(0, (bestStart - offset) / 1000))};
+}
+
+static NSString *VoiceClock(double secs) {
+    int s = (int)secs;
+    return s >= 3600 ? [NSString stringWithFormat:@"%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60] : [NSString stringWithFormat:@"%d:%02d", s / 60, s % 60];
+}
+
+- (void)stopVoice {
+    _voicePlayGen++;
+    [_voicePlayer stop]; _voicePlayer = nil;
+    _hearButton.title = @" Hear them";
+    _hearButton.image = Symbol(@"play.fill", 10, Ink());
+}
+
+// Plays eight seconds of the voice from its quoted line, so you can tell who it is by ear.
+- (void)hearVoiceAt:(double)at {
+    if (_voicePlayer) { [self stopVoice]; return; }
+    NSString *path = [[self current][@"dir"] stringByAppendingPathComponent:@"others.wav"];
+    AVAudioPlayer *p = [[AVAudioPlayer alloc] initWithContentsOfURL:[NSURL fileURLWithPath:path] error:nil];
+    if (!p) { _hearButton.title = @" Recording not found"; return; }
+    p.currentTime = MAX(0, at - 0.3);
+    [p play];
+    _voicePlayer = p;
+    NSInteger gen = ++_voicePlayGen;
+    _hearButton.title = @" Stop";
+    _hearButton.image = Symbol(@"stop.fill", 10, Ink());
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        typeof(self) me = weakSelf;
+        if (me && me->_voicePlayGen == gen) [me stopVoice];
+    });
+}
+
+- (void)askNameFor:(NSString *)label relativeTo:(NSRect)rect ofView:(NSView *)view {
+    [_namePopover close];
+    [self stopVoice];
+    NSString *current = [self speakerNames][label];
+    NSDictionary *st = [self voiceStats:label];
+    NSColor *tint = VoiceTint(label);
+    NSMutableArray *suggest = [NSMutableArray array];
+    for (NSString *n in [self knownNames]) if (![n isEqualToString:current] && suggest.count < 4) [suggest addObject:n];
+    __weak typeof(self) weakSelf = self;
+    CGFloat W = 340, P = 22, y = 22;
+    FlippedView *box = [FlippedView new];
+
+    // A small waveform in the voice's colour, then who this is so far.
+    FlippedView *mark = [FlippedView new];
+    NSArray *hs = @[@6, @12, @18, @10, @14];
+    for (NSUInteger i = 0; i < hs.count; i++) {
+        FlippedView *bar = [FlippedView new]; bar.fill = tint; bar.radius = 1.5; bar.flat = YES;
+        CGFloat h = [hs[i] doubleValue];
+        bar.frame = NSMakeRect(i * 5, (18 - h) / 2, 3, h);
+        [mark addSubview:bar];
+    }
+    mark.frame = NSMakeRect(P, y + 1, 24, 18);
+    [box addSubview:mark];
+    NSTextField *who = Text(current.length ? [NSString stringWithFormat:@"%@  ·  %@", current, label] : label, Sans(13, NSFontWeightSemibold), tint);
+    who.frame = NSMakeRect(P + 32, y + 1, W - 2 * P - 32, 18);
+    [box addSubview:who];
+    y += 28;
+    double secs = [st[@"seconds"] doubleValue];
+    if (secs > 0) {
+        NSString *len = secs < 60 ? @"under a minute" : [NSString stringWithFormat:@"%d min", (int)round(secs / 60)];
+        NSTextField *fact = Wrap([NSString stringWithFormat:@"Spoke for %@, %d%% of the call", len, (int)round([st[@"share"] doubleValue] * 100)],
+                                 Display(17), Ink());
+        CGFloat fh = LabelHeight(fact, W - 2 * P);
+        fact.frame = NSMakeRect(P, y, W - 2 * P, fh);
+        [box addSubview:fact];
+        y += fh + 14;
+    }
+
+    // Their own words, and the chance to hear them say it.
+    NSString *quote = st[@"quote"];
+    if (quote.length) {
+        FlippedView *rule = [FlippedView new]; rule.fill = [tint colorWithAlphaComponent:0.7]; rule.radius = 1; rule.flat = YES;
+        NSFont *qf = [[NSFontManager sharedFontManager] convertFont:Sans(14, NSFontWeightRegular) toHaveTrait:NSItalicFontMask];
+        NSTextField *q = Wrap([NSString stringWithFormat:@"“%@”", quote], qf, Ink());
+        q.maximumNumberOfLines = 4;
+        q.cell.truncatesLastVisibleLine = YES;
+        CGFloat qh = MIN(LabelHeight(q, W - 2 * P - 14), 84);
+        q.frame = NSMakeRect(P + 14, y, W - 2 * P - 14, qh);
+        rule.frame = NSMakeRect(P, y + 2, 2.5, qh - 4);
+        [box addSubview:rule]; [box addSubview:q];
+        y += qh + 10;
+        double audioAt = [st[@"audioAt"] doubleValue];
+        FlippedView *cap = [FlippedView new]; cap.fill = [tint colorWithAlphaComponent:0.13]; cap.radius = 13; cap.flat = YES;
+        cap.frame = NSMakeRect(P, y, 112, 26);
+        _hearButton = [BlockButton withTitle:@" Hear them" image:Symbol(@"play.fill", 10, Ink()) handler:^(BlockButton *x) { [weakSelf hearVoiceAt:audioAt]; }];
+        _hearButton.font = Sans(12.5, NSFontWeightSemibold);
+        _hearButton.imagePosition = NSImageLeft;
+        _hearButton.imageHugsTitle = YES;
+        _hearButton.transparent = NO;
+        _hearButton.bordered = NO;
+        _hearButton.frame = cap.bounds;
+        [cap addSubview:_hearButton];
+        NSTextField *when = Text([@"from " stringByAppendingString:VoiceClock([st[@"at"] doubleValue])], Sans(12, NSFontWeightRegular), Muted());
+        when.frame = NSMakeRect(P + 122, y + 5, 100, 16);
+        [box addSubview:cap]; [box addSubview:when];
+        y += 38;
+    }
+
+    // The name, written on a line in the voice's colour rather than typed into a box.
+    NSTextField *field = [NSTextField textFieldWithString:current ?: @""];
+    field.placeholderAttributedString = [[NSAttributedString alloc] initWithString:@"Name this voice"
+        attributes:@{NSFontAttributeName: Sans(16, NSFontWeightMedium), NSForegroundColorAttributeName: [Muted() colorWithAlphaComponent:0.7]}];
+    field.font = Sans(16, NSFontWeightMedium);
+    field.bordered = NO; field.drawsBackground = NO; field.focusRingType = NSFocusRingTypeNone;
+    field.frame = NSMakeRect(P, y, W - 2 * P - 26, 24);
+    __weak NSTextField *weakField = field;
+    BlockButton *enter = [BlockButton withTitle:@"" image:Symbol(@"return", 12, Muted()) handler:^(BlockButton *x) {
+        NSString *t = [weakField.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        [weakSelf setName:t forVoice:label];
+    }];
+    enter.toolTip = @"Save (Return)";
+    enter.frame = NSMakeRect(W - P - 22, y + 2, 22, 20);
+    field.target = enter; field.action = @selector(performClick:);
+    TintLayerView *line = [[TintLayerView alloc] initWithFrame:NSMakeRect(P, y + 28, W - 2 * P, 1.5)];
+    line.wantsLayer = YES; line.fill = tint; line.needsDisplay = YES;
+    [box addSubview:field]; [box addSubview:enter]; [box addSubview:line];
+    y += 42;
+
+    // Names used in other calls, as quick picks.
+    if (suggest.count) {
+        NSTextField *seen = Text(@"From your other calls", Sans(11.5, NSFontWeightMedium), Muted());
+        seen.frame = NSMakeRect(P, y, W - 2 * P, 16);
+        [box addSubview:seen];
+        y += 22;
+        CGFloat x = P;
+        for (NSString *n in suggest) {
+            NSFont *cf = Sans(13, NSFontWeightMedium);
+            CGFloat cw = ceil([n sizeWithAttributes:@{NSFontAttributeName: cf}].width) + 24;
+            if (x + cw > W - P && x > P) { x = P; y += 32; }
+            FlippedView *chip = [FlippedView new]; chip.fill = Soft(); chip.radius = 13; chip.flat = YES;
+            chip.frame = NSMakeRect(x, y, cw, 26);
+            NSTextField *ct = Text(n, cf, Ink());
+            ct.frame = NSMakeRect(12, 4, cw - 20, 18);
+            [chip addSubview:ct];
+            BlockButton *pick = [BlockButton withTitle:@"" image:nil handler:^(BlockButton *b) { [weakSelf setName:n forVoice:label]; }];
+            pick.transparent = YES;
+            pick.frame = chip.bounds;
+            [chip addSubview:pick];
+            [box addSubview:chip];
+            x += cw + 8;
+        }
+        y += 38;
+    }
+    if (current.length) {
+        BlockButton *back = [BlockButton withTitle:[NSString stringWithFormat:@"Back to “%@”", label] image:nil
+                                           handler:^(BlockButton *b) { [weakSelf setName:@"" forVoice:label]; }];
+        back.font = Sans(12.5, NSFontWeightMedium);
+        back.contentTintColor = Muted();
+        [back sizeToFit];
+        back.frame = NSMakeRect(P - 4, y - 4, back.frame.size.width + 8, 22);
+        [box addSubview:back];
+        y += 26;
+    }
+    y += 12;
+    box.frame = NSMakeRect(0, 0, W, y);
+#ifdef BOLO_PREVIEW
+    if (getenv("BOLO_NAME_SNAP")) {
+        static BOOL once; if (once) return; once = YES;
+        NSAppearance *ap = [NSAppearance appearanceNamed:getenv("BOLO_NAME_DARK") ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua];
+        box.appearance = ap;
+        [ap performAsCurrentDrawingAppearance:^{
+            box.wantsLayer = YES; box.layer.backgroundColor = Card().CGColor;
+            NSBitmapImageRep *rep = [box bitmapImageRepForCachingDisplayInRect:box.bounds];
+            [box cacheDisplayInRect:box.bounds toBitmapImageRep:rep];
+            [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:@(getenv("BOLO_NAME_SNAP")) atomically:YES];
+        }];
+        return;
+    }
+#endif
+    NSViewController *vc = [NSViewController new];
+    vc.view = box;
+    _namePopover = [NSPopover new];
+    _namePopover.behavior = NSPopoverBehaviorTransient;
+    _namePopover.delegate = (id<NSPopoverDelegate>)self;
+    _namePopover.contentViewController = vc;
+    _namePopover.contentSize = box.frame.size;
+    [_namePopover showRelativeToRect:rect ofView:view preferredEdge:NSRectEdgeMaxY];
+    [box.window makeFirstResponder:field];
+}
+
+- (void)popoverDidClose:(NSNotification *)n { if (n.object == _namePopover) [self stopVoice]; }
+
+- (void)setName:(NSString *)name forVoice:(NSString *)label {
+    [_namePopover close];
+    [self stopVoice];
+    NSDictionary *m = [self current];
+    if (!m) return;
+    if ([label isEqualToString:@"Others"]) BoloSetMeetingInfo(m[@"dir"], @"othersName", name);
+    else {
+        NSDictionary *info = BoloMeetingInfo(m[@"dir"]);
+        NSMutableDictionary *names = [info[@"voiceNames"] isKindOfClass:[NSDictionary class]] ? [info[@"voiceNames"] mutableCopy] : [NSMutableDictionary dictionary];
+        if (name.length) names[label] = name; else [names removeObjectForKey:label];
+        BoloSetMeetingInfo(m[@"dir"], @"voiceNames", names.count ? names : nil);
+    }
+    NSPoint keep = _contentScroll.contentView.bounds.origin;
+    [self loadContent];
+    [self setFrameSize:self.frame.size];
+    [_contentScroll.contentView scrollToPoint:keep];
+}
+
+- (void)nameVoice:(NSMenuItem *)item {
+    NSDictionary *m = [self current];
+    NSString *label = item.representedObject;
+    if (!m || !label) return;
+    NSDictionary *info = BoloMeetingInfo(m[@"dir"]);
+    NSMutableDictionary *names = [info[@"voiceNames"] isKindOfClass:[NSDictionary class]] ? [info[@"voiceNames"] mutableCopy] : [NSMutableDictionary dictionary];
+    [self askText:[NSString stringWithFormat:@"Who is %@?", label]
+             info:@"Bolo tells voices on the other side apart and numbers them in the order they first spoke. Give this one a name and the transcript, copies and exports use it. Leave it empty to go back to the number."
+            value:names[label] ?: @"" done:^(NSString *text) {
+        if (text.length) names[label] = text; else [names removeObjectForKey:label];
+        BoloSetMeetingInfo(m[@"dir"], @"voiceNames", names.count ? names : nil);
+        [self loadContent];
+        [self setFrameSize:self.frame.size];
+    }];
+}
+
 - (NSString *)whenLine {
     NSDictionary *m = [self current];
     if (!m) return @"";
@@ -1565,7 +2473,7 @@ static FlippedView *RoleTag(NSString *type) {
     NSDictionary *m = [self current];
     if (!m) return @"";
     return BoloMeetingMarkdown(m[@"title"], [self whenLine], _summary, _summaryPlain, BoloMyNotesInDir(m[@"dir"]),
-                               withTranscript ? _transcript : nil, [self othersName]);
+                               withTranscript ? _transcript : nil, [self speakerNames]);
 }
 
 // My notes save a moment after you stop typing.
@@ -1624,8 +2532,19 @@ static FlippedView *RoleTag(NSString *type) {
     [self item:@"Save as Markdown file..." action:@selector(saveMarkdownFile) in:menu];
     [self item:@"Export as PDF..." action:@selector(exportPDF) in:menu];
     [menu addItem:NSMenuItem.separatorItem];
-    NSString *on = [self othersName];
-    [self item:on.length ? [NSString stringWithFormat:@"Rename \u201c%@\u201d...", on] : @"Name the other speaker..." action:@selector(nameOthers) in:menu];
+    NSArray *voices = [self voiceLabels];
+    if (voices.count) {
+        NSDictionary *names = [self speakerNames];
+        for (NSString *v in voices) {
+            NSMenuItem *i = [self item:[names[v] length] ? [NSString stringWithFormat:@"Rename \u201c%@\u201d (%@)...", names[v], v]
+                                                         : [NSString stringWithFormat:@"Name %@...", v]
+                                action:@selector(nameVoice:) in:menu];
+            i.representedObject = v;
+        }
+    } else {
+        NSString *on = [self othersName];
+        [self item:on.length ? [NSString stringWithFormat:@"Rename \u201c%@\u201d...", on] : @"Name the other speaker..." action:@selector(nameOthers) in:menu];
+    }
     [self item:@"Write the notes again" action:@selector(regeneratePressed) in:menu].enabled = !_regenerating && _transcript.length > 0;
     [self item:@"Open in its own window" action:@selector(popOut) in:menu];
     [self item:@"Show in Finder" action:@selector(finderPressed) in:menu];
@@ -1638,7 +2557,7 @@ static FlippedView *RoleTag(NSString *type) {
 - (void)copyMarkdown { [self flushNotes]; [_actions hubCopyText:[self markdownWithTranscript:NO]]; }
 - (void)copyPlain { [self flushNotes]; [_actions hubCopyText:BoloMarkdownToPlain([self markdownWithTranscript:NO])]; }
 - (void)copyChecklist { if (_summary) [_actions hubCopyText:BoloActionChecklist(_summary)]; }
-- (void)copyTranscript { if (_transcript.length) [_actions hubCopyText:BoloReadableTranscript(_transcript, [self othersName])]; }
+- (void)copyTranscript { if (_transcript.length) [_actions hubCopyText:BoloReadableTranscript(_transcript, [self speakerNames])]; }
 
 static NSString *SafeFileName(NSString *s) {
     NSString *t = [[s ?: @"Meeting notes" componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"/\\:?*\"<>|"]] componentsJoinedByString:@" "];
@@ -1812,6 +2731,13 @@ static NSAttributedString *StyledMarkdown(NSString *md, CGFloat base) {
     NSDictionary *m = [self current];
     if (!m) return;
     NSMenu *menu = [NSMenu new];
+    NSString *sugg = [m[@"folder"] length] ? @"" : m[@"suggestedFolder"];
+    if ([sugg length]) {
+        NSMenuItem *yes = [self item:[NSString stringWithFormat:@"Move to %@", sugg] action:@selector(moveToFolder:) in:menu];
+        yes.representedObject = sugg;
+        [self item:@"Don't suggest a folder" action:@selector(dismissSuggestedFolder) in:menu];
+        [menu addItem:NSMenuItem.separatorItem];
+    }
     for (NSString *f in [self folderNames]) {
         NSMenuItem *i = [self item:f action:@selector(moveToFolder:) in:menu];
         i.representedObject = f;
@@ -1823,7 +2749,74 @@ static NSAttributedString *StyledMarkdown(NSString *md, CGFloat base) {
     [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, NSHeight(from.bounds) + 4) inView:from];
 }
 
-- (void)moveToFolder:(NSMenuItem *)i { NSDictionary *m = [self current]; if (m) { BoloSetMeetingInfo(m[@"dir"], @"folder", i.representedObject); [self reload]; } }
+- (void)moveToFolder:(NSMenuItem *)i {
+    NSDictionary *m = [self current];
+    if (!m) return;
+    BoloSetMeetingInfo(m[@"dir"], @"folder", i.representedObject);
+    BoloSetMeetingInfo(m[@"dir"], @"suggestedFolder", nil);
+    [self reload];
+}
+- (void)dismissSuggestedFolder { NSDictionary *m = [self current]; if (m) { BoloSetMeetingInfo(m[@"dir"], @"suggestedFolder", nil); [self reload]; } }
+
+// Claude proposes a folder for each unfiled meeting (the 40 most recent); you tick what to keep, then they move.
+- (void)organisePressed {
+    if (_organising) return;
+    NSMutableArray *unfiled = [NSMutableArray array];
+    NSArray *all = [(_allMeetings ?: _meetings) sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) { return [b[@"date"] compare:a[@"date"]]; }];
+    for (NSDictionary *m in all) if (![m[@"folder"] length] && unfiled.count < 40) [unfiled addObject:m];
+    if (!unfiled.count) { [self showOrganiseMessage:@"Every meeting is already in a folder." info:nil]; return; }
+    _organising = YES;
+    [self setFrameSize:self.frame.size];
+    __weak typeof(self) weakSelf = self;
+    [_actions hubOrganiseMeetings:unfiled folders:[self folderNames] completion:^(NSArray<NSDictionary *> *plan, NSString *error) {
+        typeof(self) me = weakSelf;
+        if (!me) return;
+        me->_organising = NO;
+        [me setFrameSize:me.frame.size];
+        if (error) [me showOrganiseMessage:@"Couldn't sort your meetings" info:error];
+        else if (!plan.count) [me showOrganiseMessage:@"No clear folders yet"
+                                                 info:@"Claude couldn't tell which client, project or team these meetings belong to, so nothing was suggested."];
+        else [me reviewFolderPlan:plan];
+    }];
+}
+
+- (void)showOrganiseMessage:(NSString *)title info:(NSString *)info {
+    NSAlert *a = [NSAlert new];
+    a.messageText = title; a.informativeText = info ?: @"";
+    [a addButtonWithTitle:@"OK"];
+    [a beginSheetModalForWindow:self.window completionHandler:nil];
+}
+
+- (void)reviewFolderPlan:(NSArray<NSDictionary *> *)plan {
+    CGFloat rowH = 24, w = 420, h = MIN(320, plan.count * rowH + 4);
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, w, h)];
+    scroll.hasVerticalScroller = plan.count * rowH > h; scroll.drawsBackground = NO;
+    FlippedView *doc = [[FlippedView alloc] initWithFrame:NSMakeRect(0, 0, w, plan.count * rowH)];
+    NSMutableArray<NSButton *> *boxes = [NSMutableArray array];
+    [plan enumerateObjectsUsingBlock:^(NSDictionary *p, NSUInteger i, BOOL *stop) {
+        NSButton *b = [NSButton checkboxWithTitle:[NSString stringWithFormat:@"%@: %@", p[@"folder"], p[@"title"]] target:nil action:nil];
+        b.state = NSControlStateValueOn;
+        b.lineBreakMode = NSLineBreakByTruncatingTail;
+        b.frame = NSMakeRect(0, i * rowH, w - 16, rowH - 2);
+        [doc addSubview:b];
+        [boxes addObject:b];
+    }];
+    scroll.documentView = doc;
+    NSAlert *a = [NSAlert new];
+    a.messageText = plan.count == 1 ? @"Put 1 meeting in a folder?" : [NSString stringWithFormat:@"Put %lu meetings in folders?", (unsigned long)plan.count];
+    a.informativeText = @"Untick any that look wrong. Meetings Claude wasn't sure about stay where they are.";
+    a.accessoryView = scroll;
+    [a addButtonWithTitle:@"Move them"]; [a addButtonWithTitle:@"Cancel"];
+    [a beginSheetModalForWindow:self.window completionHandler:^(NSModalResponse r) {
+        if (r != NSAlertFirstButtonReturn) return;
+        [plan enumerateObjectsUsingBlock:^(NSDictionary *p, NSUInteger i, BOOL *stop) {
+            if (boxes[i].state != NSControlStateValueOn || ![p[@"dir"] length]) return;
+            BoloSetMeetingInfo(p[@"dir"], @"folder", p[@"folder"]);
+            BoloSetMeetingInfo(p[@"dir"], @"suggestedFolder", nil);
+        }];
+        [self reload];
+    }];
+}
 - (void)removeFromFolder { NSDictionary *m = [self current]; if (m) { BoloSetMeetingInfo(m[@"dir"], @"folder", nil); [self reload]; } }
 - (void)newFolder {
     NSDictionary *m = [self current];
@@ -1848,6 +2841,7 @@ static NSMutableArray *gMeetingWindows;
     NSWindow *w = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 640, 720)
                                               styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable | NSWindowStyleMaskMiniaturizable
                                                 backing:NSBackingStoreBuffered defer:NO];
+    BoloCapturePrivacy(w);
     w.title = m[@"title"];
     w.releasedWhenClosed = NO;
     NSScrollView *sv = [[NSScrollView alloc] initWithFrame:w.contentView.bounds];
@@ -1996,8 +2990,9 @@ static NSMutableArray *gMeetingWindows;
     _title.frame = NSMakeRect(pad, top, w, 44);
     CGFloat y = top + 58;
     _start.frame = NSMakeRect(pad, y, PrimaryWidth(_start), 30);
+    _phone.frame = NSMakeRect(NSMaxX(_start.frame) + 10, y, _phone.hidden ? 0 : PrimaryWidth(_phone), 30);
     [_ask sizeToFit];
-    _ask.frame = NSMakeRect(NSMaxX(_start.frame) + 18, y + 5, _ask.frame.size.width, 20);
+    _ask.frame = NSMakeRect((_phone.hidden ? NSMaxX(_start.frame) : NSMaxX(_phone.frame)) + 18, y + 5, _ask.frame.size.width, 20);
     _modelLabel.frame = NSMakeRect(NSMaxX(_ask.frame) + 24, y + 6, 92, 18);
     _model.frame = NSMakeRect(NSMaxX(_modelLabel.frame), y + 1, 200, 28);
     y += 46;
@@ -2031,8 +3026,14 @@ static NSMutableArray *gMeetingWindows;
     CGFloat listW = 280, h = MAX(260, s.height - y - 24);
     BOOL folders = [self folderNames].count > 0;
     _folderFilter.hidden = !has || !folders;
-    if (!_folderFilter.hidden) _folderFilter.frame = NSMakeRect(pad, y, listW - 12, 28);
-    CGFloat ly = folders ? 36 : 0;
+    _organise.hidden = !has;
+    _organise.title = _organising ? @" Sorting your meetings..." : (folders ? @" Organise" : @" Organise into folders");
+    _organise.enabled = !_organising;
+    [_organise sizeToFit];
+    CGFloat ow = _organise.frame.size.width + 12;
+    _organise.frame = NSMakeRect(folders ? pad + listW - 12 - ow : pad, y + 2, ow, 24);
+    if (!_folderFilter.hidden) _folderFilter.frame = NSMakeRect(pad, y, listW - 12 - ow - 8, 28);
+    CGFloat ly = has ? 36 : 0;
     _listScroll.frame = NSMakeRect(pad, y + ly, listW, h - ly);
     CGFloat iy = 0;
     for (MeetingItem *it in _listDoc.subviews) { it.frame = NSMakeRect(0, iy, listW - 12, 90); iy += 96; }
@@ -2064,8 +3065,10 @@ static NSMutableArray *gMeetingWindows;
     _detailTitle.frame = NSMakeRect(22, 20, hx - 30, 32);
     _detailTitle.toolTip = @"Click to rename";
     NSString *fname = m[@"folder"];
-    _folderChip.title = [fname length] ? [@" " stringByAppendingString:fname] : @" Add folder";
-    _folderChip.contentTintColor = Muted();
+    NSString *sugg = [fname length] ? @"" : m[@"suggestedFolder"];
+    _folderChip.title = [fname length] ? [@" " stringByAppendingString:fname]
+                      : [sugg length] ? [NSString stringWithFormat:@" Move to %@?", sugg] : @" Add folder";
+    _folderChip.contentTintColor = [sugg length] ? Ink() : Muted();
     [_folderChip sizeToFit];
     _folderChip.frame = NSMakeRect(20, 52, _folderChip.frame.size.width + 12, 22);
     _detailMeta.frame = NSMakeRect(NSMaxX(_folderChip.frame) + 8, 54, dw - NSMaxX(_folderChip.frame) - 32, 18);
@@ -5377,6 +6380,7 @@ static NSDictionary *LiveSpecForRep(NSDictionary *r) {
     _panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 320, 40)
                                         styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
                                           backing:NSBackingStoreBuffered defer:NO];
+    BoloCapturePrivacy(_panel);
     _panel.level = NSStatusWindowLevel;
     _panel.opaque = NO; _panel.backgroundColor = NSColor.clearColor; _panel.hasShadow = YES;
     _panel.hidesOnDeactivate = NO; _panel.becomesKeyOnlyIfNeeded = YES;
@@ -5797,6 +6801,12 @@ static FlippedView *SessionRow(NSString *symbol, NSColor *tile, NSColor *tint, N
 
 @end
 
+#pragma mark - Screen share privacy
+
+BOOL BoloHideFromCapture = NO;
+void BoloCapturePrivacy(NSWindow *w) { w.sharingType = BoloHideFromCapture ? NSWindowSharingNone : NSWindowSharingReadOnly; }
+void BoloApplyCapturePrivacy(void) { for (NSWindow *w in NSApp.windows) BoloCapturePrivacy(w); }
+
 #pragma mark - The window
 
 @interface HubWindow () <NSWindowDelegate>
@@ -5866,7 +6876,31 @@ static FlippedView *SessionRow(NSString *symbol, NSColor *tile, NSColor *tint, N
     [_doc setFrameSize:NSMakeSize(W, MAX(y, _scroll.contentSize.height))];
 }
 
-- (void)switchFlipped:(NSSwitch *)sw { [_actions hubSetSetting:sw.identifier value:@(sw.state == NSControlStateValueOn)]; }
+- (void)switchFlipped:(NSSwitch *)sw {
+    [_actions hubSetSetting:sw.identifier value:@(sw.state == NSControlStateValueOn)];
+    if ([sw.identifier isEqualToString:@"detect"]) [self reload];   // starting without asking needs calls to be noticed
+}
+- (void)askAgainPicked:(NSPopUpButton *)p {
+    NSString *app = p.selectedItem.representedObject;
+    if (!app.length) return;
+    [_actions hubSetSetting:@"askAgain" value:app];
+    [self reload];
+}
+- (void)chooseNotesFolder {
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.canChooseDirectories = YES; panel.canChooseFiles = NO; panel.canCreateDirectories = YES;
+    panel.prompt = @"Use this folder";
+    panel.message = @"New meeting notes go here. Notes already saved stay where they are.";
+    NSString *now = [[_actions hubSettings][@"notesFolder"] stringByExpandingTildeInPath];
+    if (now.length) panel.directoryURL = [NSURL fileURLWithPath:now];
+    void (^done)(NSModalResponse) = ^(NSModalResponse r) {
+        if (r != NSModalResponseOK || !panel.URL.path.length) return;
+        [self->_actions hubSetSetting:@"notesFolder" value:panel.URL.path];
+        [self reload];
+    };
+    if (self.window) [panel beginSheetModalForWindow:self.window completionHandler:done];
+    else done([panel runModal]);
+}
 - (void)settingPicked:(NSPopUpButton *)p {
     [_actions hubSetSetting:p.identifier value:p.selectedItem.representedObject];
     // the engine decides which rows apply (Claude model pickers, the Ollama model), so redraw
@@ -5907,6 +6941,17 @@ static NSPopUpButton *SettingPopup(NSString *key, NSArray<NSArray *> *options, i
     time.target = self; time.action = @selector(reminderTimePicked:);
     [time sizeToFit];
 
+    NSArray *never = st[@"neverAsk"] ?: @[];
+    NSString *neverAskHint = never.count ? [never componentsJoinedByString:@", "] : @"None yet. Pick Never on a meeting card to add one.";
+    NSPopUpButton *neverAsk = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 220, 28) pullsDown:YES];
+    neverAsk.font = Sans(13, NSFontWeightRegular);
+    [neverAsk addItemWithTitle:never.count ? @"Ask again in..." : @"No apps"];
+    for (NSString *app in never) { [neverAsk addItemWithTitle:app]; neverAsk.lastItem.representedObject = app; }
+    neverAsk.enabled = never.count > 0;
+    neverAsk.target = self; neverAsk.action = @selector(askAgainPicked:);
+    NSButton *folder = [NSButton buttonWithTitle:@"Choose folder" target:self action:@selector(chooseNotesFolder)];
+    folder.bezelStyle = NSBezelStyleRounded; folder.font = Sans(13, NSFontWeightSemibold);
+
     // section, label, hint, control
     NSButton *about = [NSButton buttonWithTitle:@"Edit your details" target:self action:@selector(editAboutYou)];
     about.bezelStyle = NSBezelStyleRounded; about.font = Sans(13, NSFontWeightSemibold);
@@ -5923,7 +6968,18 @@ static NSPopUpButton *SettingPopup(NSString *key, NSArray<NSArray *> *options, i
         @[@"", @"Learn from my edits", @"Remembers words you fix in the text box.", @"learn"],
         @[@"", @"Sounds", @"A soft click when dictation starts and stops.", @"sounds"],
         @[@"", @"Floating bar", @"The bar at the edge of your screen with the mic and transforms.", @"floatingBar"],
-        @[@"Meetings", @"Ask before taking meeting notes", @"Bolo asks when a call starts. Nothing records without a yes.", @"detect"],
+        @[@"Notetaker", @"Notice calls", @"Spots when a call app starts using your microphone.", @"detect"],
+        @[@"", @"Start notes without asking", @"Records as soon as Bolo notices a call. Tell the others you're recording.", @"autoStart"],
+        @[@"", @"When a call ends", @"What Bolo does once the call app lets go of your microphone.",
+          SettingPopup(@"endAction", @[@[@"Ask, then stop in 30 s", @"ask"], @[@"Stop straight away", @"stop"], @[@"Keep recording", @"keep"]], st[@"endAction"], self)],
+        @[@"", @"Longest recording", @"Notes stop on their own at this length.",
+          SettingPopup(@"maxHours", @[@[@"1 hour", @1], @[@"2 hours", @2], @[@"3 hours", @3], @[@"4 hours", @4]], st[@"maxHours"], self)],
+        @[@"", @"Open notes when ready", @"Opens the Notetaker page as soon as the summary is written.", @"openNotes"],
+        @[@"", @"Notes shortcut", @"Starts notes, or stops them if they're already running.",
+          SettingPopup(@"notesShortcut", @[@[@"Off", @""], @[@"Option + M", @"opt+m"], @[@"Control + Option + M", @"ctrl+opt+m"]], st[@"notesShortcut"], self)],
+        @[@"", @"Hide Bolo when sharing your screen", @"The bar, cards and Bolo window stay out of screen shares and screenshots.", @"hideCapture"],
+        @[@"", @"Apps Bolo never asks about", neverAskHint, neverAsk],
+        @[@"", @"Notes folder", st[@"notesFolder"] ?: @"", folder],
         @[@"", @"Coach every meeting", @"Right after the notes, unless the call is personal.", @"autoCoach"],
         @[@"Voice gym", @"Daily goal", @"How much practice counts as a full day.",
           SettingPopup(@"goal", @[@[@"Casual, 20 XP", @20], @[@"Regular, 40 XP", @40], @[@"Serious, 60 XP", @60], @[@"Intense, 80 XP", @80]], st[@"goal"], self)],
@@ -5954,7 +7010,7 @@ static NSPopUpButton *SettingPopup(NSString *key, NSArray<NSArray *> *options, i
     for (NSArray *r in rows) {
         if ([r[0] length]) {
             if (y > 70) y += 14;
-            NSTextField *sec = Text([r[0] uppercaseString], Sans(11.5, NSFontWeightBold), Muted());
+            NSTextField *sec = Text(r[0], Sans(13, NSFontWeightSemibold), Muted());
             sec.frame = NSMakeRect(in, y, cw, 16); [card addSubview:sec];
             y += 22;
         }
@@ -5962,7 +7018,7 @@ static NSPopUpButton *SettingPopup(NSString *key, NSArray<NSArray *> *options, i
         l.frame = NSMakeRect(in, y + 7, cw - 300, 20);
         [card addSubview:l];
         NSTextField *h = Text(r[2], Sans(12.5, NSFontWeightRegular), Muted());
-        h.lineBreakMode = NSLineBreakByTruncatingTail;
+        h.lineBreakMode = [r[1] isEqualToString:@"Notes folder"] ? NSLineBreakByTruncatingMiddle : NSLineBreakByTruncatingTail;
         if ([r[1] isEqualToString:@"AI engine"] && problem.length) h.textColor = WarnInk();
         h.frame = NSMakeRect(in, y + 28, cw - 300, 17);
         [card addSubview:h];
@@ -5971,6 +7027,7 @@ static NSPopUpButton *SettingPopup(NSString *key, NSArray<NSArray *> *options, i
             NSSwitch *sw = [NSSwitch new];
             sw.state = [st[r[3]] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
             sw.identifier = r[3]; sw.target = self; sw.action = @selector(switchFlipped:);
+            if ([r[3] isEqualToString:@"autoStart"] && ![st[@"detect"] boolValue]) sw.enabled = NO;
             [sw sizeToFit];
             sw.frame = NSMakeRect(right - sw.frame.size.width, y + 14, sw.frame.size.width, sw.frame.size.height);
             [sw setAccessibilityLabel:r[1]];
@@ -6074,6 +7131,7 @@ static NSArray *SubTabs(NSInteger top) {
                                           styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable |
                                                     NSWindowStyleMaskResizable | NSWindowStyleMaskFullSizeContentView
                                             backing:NSBackingStoreBuffered defer:NO];
+    BoloCapturePrivacy(_window);
     _window.titlebarAppearsTransparent = YES;
     _window.titleVisibility = NSWindowTitleHidden;
     _window.title = @"Bolo";
@@ -6759,6 +7817,7 @@ static const CGFloat kCollapsedW = 58, kCollapsedH = 12, kExpandedH = 48, kDisc 
     _panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, kCollapsedW, kCollapsedH)
                                         styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
                                           backing:NSBackingStoreBuffered defer:NO];
+    BoloCapturePrivacy(_panel);
     _panel.level = NSStatusWindowLevel;
     _panel.opaque = NO;
     _panel.backgroundColor = NSColor.clearColor;
@@ -7087,6 +8146,7 @@ static const CGFloat kCollapsedW = 58, kCollapsedH = 12, kExpandedH = 48, kDisc 
         _tipPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 10, 40)
                                                styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
                                                  backing:NSBackingStoreBuffered defer:NO];
+    BoloCapturePrivacy(_tipPanel);
         _tipPanel.level = NSStatusWindowLevel;
         _tipPanel.opaque = NO;
         _tipPanel.backgroundColor = NSColor.clearColor;
@@ -7337,6 +8397,7 @@ static SetupWindow *gSetup;
         _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 640, 700)
                                               styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskFullSizeContentView
                                                 backing:NSBackingStoreBuffered defer:NO];
+    BoloCapturePrivacy(_window);
         _window.titlebarAppearsTransparent = YES;
         _window.title = @"Set up Bolo";
         _window.releasedWhenClosed = NO;

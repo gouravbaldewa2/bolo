@@ -27,6 +27,8 @@ typedef void (^SampleSink)(const float *samples, NSUInteger count, double hostTi
 - (void)removeSinkForKey:(NSString *)key;
 @end
 
+static void SetNotesStage(NSString *dir, NSString *_Nullable stage);
+
 @implementation AudioIn {
     AVAudioEngine *_engine;
     AVAudioConverter *_converter;
@@ -316,6 +318,7 @@ static NSPanel *MakePanel(NSRect frame) {
     BoloPanel *p = [[BoloPanel alloc] initWithContentRect:frame
                                                 styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
                                                   backing:NSBackingStoreBuffered defer:NO];
+    BoloCapturePrivacy(p);
     p.level = NSStatusWindowLevel;
     p.opaque = NO;
     p.backgroundColor = NSColor.clearColor;
@@ -511,6 +514,7 @@ static NSColor *PillBlue(void) { return [NSColor colorWithSRGBRed:0.184 green:0.
     _panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 200, kPillH)
                                         styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
                                           backing:NSBackingStoreBuffered defer:NO];
+    BoloCapturePrivacy(_panel);
     _panel.level = NSStatusWindowLevel;
     _panel.opaque = NO;
     _panel.backgroundColor = NSColor.clearColor;
@@ -734,8 +738,12 @@ static NSString *WriteStructuredSummary(BoloConfig *cfg, NSString *dir, NSString
     if (mine.length)
         transcriptMd = [transcriptMd stringByAppendingFormat:@"\n\n---\nNOTES THE PERSON WROTE THEMSELVES (not part of the conversation). "
                         @"Use them to decide what matters most, and include any point or action they add:\n%@\n", mine];
-    NSDictionary *summary = BoloSummarizeStructured(cfg, transcriptMd, errOut);
+    NSDictionary *summary = BoloSummarizeStructured(cfg, transcriptMd, BoloMeetingFolders([dir stringByDeletingLastPathComponent]), errOut);
     if (!summary) return nil;
+    // A folder suggestion is only offered; the meeting moves when you accept it on the Notetaker page.
+    NSString *suggested = summary[@"folder_suggestion"];
+    BOOL filed = [BoloMeetingInfo(dir)[@"folder"] length] > 0;
+    BoloSetMeetingInfo(dir, @"suggestedFolder", filed || ![suggested length] ? nil : suggested);
     NSData *json = [NSJSONSerialization dataWithJSONObject:summary options:NSJSONWritingPrettyPrinted error:nil];
     [json writeToFile:[dir stringByAppendingPathComponent:@"summary.json"] atomically:YES];
     NSString *mdPath = [dir stringByAppendingPathComponent:@"summary.md"];
@@ -767,6 +775,22 @@ static CFMachPortRef gTap;
 static BoloApp *gApp;
 static NSArray *DropQuiet(NSArray<NSDictionary *> *segs, NSString *wavPath);
 static void PasteLog(NSString *line);
+
+// Room mode needs to know your voice through this Mac's microphone, and dictation is exactly that. The newest
+// twelve clips are kept, on this Mac only, and nothing else in the dictation is stored.
+static void KeepVoiceClip(NSData *audio, NSUInteger count) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSString *dir = BoloVoiceClipsDir();
+        NSFileManager *fm = [NSFileManager defaultManager];
+        [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        NSRange speech = BoloSpeechRange(audio.bytes, count, (int)kRate);
+        NSUInteger n = MIN(speech.length, (NSUInteger)(kRate * 15));
+        BoloWriteWav([dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%.0f.wav", [NSDate date].timeIntervalSince1970]],
+                     (const float *)audio.bytes + speech.location, n, (int)kRate);
+        NSArray *clips = [[fm contentsOfDirectoryAtPath:dir error:nil] sortedArrayUsingSelector:@selector(compare:)];
+        for (NSUInteger i = 0; i + 12 < clips.count; i++) [fm removeItemAtPath:[dir stringByAppendingPathComponent:clips[i]] error:nil];
+    });
+}
 
 static CGEventRef TapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef ev, void *refcon);
 
@@ -830,6 +854,9 @@ static CGEventRef TapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRe
     BoloLiveSession *_live;
     NSUInteger _serverIdleGen;
     NSUInteger _notesTranscribing;   // meetings still being transcribed; Whisper stays loaded for them
+    BoloMeetingChunker *_micChunker, *_sysChunker;   // transcribe the meeting as it goes
+    NSTimer *_chunkTimer;
+    BOOL _chunkBusy;
     NotesChip *_chip;
     NSString *_notesTitle;
 
@@ -846,6 +873,7 @@ static CGEventRef TapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRe
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
     gApp = self;
     _cfg = [BoloConfig load];
+    BoloHideFromCapture = _cfg.hideFromScreenShare;
     [BoloWhisperServer stopLeftoverServer];
     _hud = [HUD new];
     _firstSeen = [NSMutableDictionary dictionary];
@@ -1007,6 +1035,16 @@ static void OnMain(dispatch_block_t b) { dispatch_async(dispatch_get_main_queue(
     // Ctrl + Cmd + V pastes the last transcript again.
     if (type == kCGEventKeyDown && key == kVK_ANSI_V && cmd && ctrl && !opt) {
         if (!repeat) OnMain(^{ [self pasteLast]; });
+        return NULL;
+    }
+
+    // The notes shortcut (Option + M, or Control + Option + M): starts notes, or stops them.
+    if (type == kCGEventKeyDown && key == kVK_ANSI_M && [self notesShortcutMatchesFlags:fl]) {
+        if (!repeat) {
+            // With Right Option as the dictation key, Option went down first and started dictation: drop it.
+            if (_ks == KSRecording) { _ks = KSWaitRelease; OnMain(^{ [self finishDictation:NO]; }); }
+            OnMain(^{ [self toggleNotesFromShortcut]; });
+        }
         return NULL;
     }
 
@@ -1316,6 +1354,7 @@ static NSString *FocusedWindowText(void) {
     if (voiced < 0.2) { [live cancel]; [_hud showMessage:@"Didn't hear any speech" for:2]; [self scheduleServerUnload]; return; }
 
     [_hud showWorking:@"Writing it down"];
+    if (voiced >= 3 && BoloVoiceSplitInstalled()) KeepVoiceClip(audio, count);
     NSRunningApplication *target = NSWorkspace.sharedWorkspace.frontmostApplication;
     BoloConfig *cfg = _cfg;
     if (live) {
@@ -1365,7 +1404,7 @@ static NSString *FocusedWindowText(void) {
     NSUInteger g = ++_serverIdleGen;
     double minutes = MAX(0.5, _cfg.liveIdleMinutes);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(minutes * 60 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if (self->_serverIdleGen == g && !self->_dictating && !self->_notesTranscribing) [self->_server stop];
+        if (self->_serverIdleGen == g && !self->_dictating && !self->_notesTranscribing && !self->_notesRunning) [self->_server stop];
     });
 }
 
@@ -1805,7 +1844,7 @@ static void PostCommandKey(CGKeyCode key) {
 - (NSString *)hubSummaryModel { return _cfg.claudeModel; }
 - (void)hubSetSummaryModel:(NSString *)model { _cfg.claudeModel = model; [_cfg save]; }
 - (NSDictionary *)hubNotesState {
-    return @{@"running": @(_notesRunning), @"title": _notesTitle ?: @"Meeting", @"start": _notesStart ?: [NSDate date]};
+    return @{@"running": @(_notesRunning), @"title": _notesTitle ?: @"Meeting", @"start": _notesStart ?: [NSDate date], @"dir": _notesRunning && _notesDir ? _notesDir : @""};
 }
 - (void)hubStartNotes { [self startNotesManually]; }
 - (void)hubStopNotes { [self stopNotes]; }
@@ -1822,12 +1861,30 @@ static void PostCommandKey(CGKeyCode key) {
 }
 - (void)hubRegenerateSummaryInDir:(NSString *)dir completion:(void (^)(NSString *))done {
     BoloConfig *cfg = _cfg;
+    SetNotesStage(dir, @"notes");
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSString *md = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"transcript.md"] encoding:NSUTF8StringEncoding error:nil];
         NSString *err = nil;
         if (!md.length) err = @"This meeting has no transcript yet.";
         else if (!WriteStructuredSummary(cfg, dir, md, &err) && !err) err = @"No summary came back.";
+        SetNotesStage(dir, nil);
         dispatch_async(dispatch_get_main_queue(), ^{ if (!err) [self hubPathUnlocks]; done(err); });
+    });
+}
+- (void)hubOrganiseMeetings:(NSArray<NSDictionary *> *)meetings folders:(NSArray<NSString *> *)folders
+                 completion:(void (^)(NSArray<NSDictionary *> *, NSString *))done {
+    BoloConfig *cfg = _cfg;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSMutableArray *items = [NSMutableArray array];
+        for (NSDictionary *m in meetings) {
+            NSData *js = [NSData dataWithContentsOfFile:[m[@"dir"] stringByAppendingPathComponent:@"summary.json"]];
+            NSDictionary *sum = js ? [NSJSONSerialization JSONObjectWithData:js options:0 error:nil] : nil;
+            NSString *overview = [sum isKindOfClass:[NSDictionary class]] && [sum[@"overview"] isKindOfClass:[NSString class]] ? sum[@"overview"] : @"";
+            [items addObject:@{@"dir": m[@"dir"], @"title": m[@"title"] ?: @"", @"date": m[@"date"] ?: [NSDate date], @"overview": overview}];
+        }
+        NSString *err = nil;
+        NSArray *plan = BoloOrganiseMeetings(cfg, items, folders, &err);
+        dispatch_async(dispatch_get_main_queue(), ^{ done(plan, err); });
     });
 }
 - (void)hubAsk:(NSString *)question meetings:(NSArray<NSDictionary *> *)meetings completion:(void (^)(NSDictionary *, NSString *))done {
@@ -2002,7 +2059,11 @@ static NSString *PathName(NSString *pid) {
              @"ollamaModel": _cfg.ollamaModel ?: @"",
              @"ollamaModels": [_cfg.aiEngine isEqualToString:@"ollama"] ? BoloOllamaModels(_cfg) : @[],
              @"userName": _cfg.userName ?: @"", @"userRole": _cfg.userRole ?: @"", @"userGoals": _cfg.userGoals ?: @"",
-             @"onboarded": @(_cfg.onboarded), @"analytics": @(_cfg.analytics)};
+             @"onboarded": @(_cfg.onboarded), @"analytics": @(_cfg.analytics),
+             @"autoStart": @(_cfg.autoStartNotes), @"endAction": _cfg.meetingEndAction ?: @"ask",
+             @"maxHours": @((NSInteger)round(_cfg.meetingMaxHours)), @"openNotes": @(_cfg.openNotesWhenReady),
+             @"notesShortcut": _cfg.meetingShortcut ?: @"", @"hideCapture": @(_cfg.hideFromScreenShare),
+             @"neverAsk": _cfg.neverAskApps ?: @[], @"notesFolder": [[_cfg expand:_cfg.notesFolder] stringByAbbreviatingWithTildeInPath]};
 }
 
 - (void)hubSetSetting:(NSString *)key value:(id)value {
@@ -2063,6 +2124,28 @@ static NSString *PathName(NSString *pid) {
             [self installTap];
             [_hub reloadIfVisible];
         }
+    } else if ([key isEqualToString:@"autoStart"]) {
+        _cfg.autoStartNotes = on; [_cfg save];
+    } else if ([key isEqualToString:@"endAction"] && ([str isEqualToString:@"ask"] || [str isEqualToString:@"stop"] || [str isEqualToString:@"keep"])) {
+        _cfg.meetingEndAction = str; [_cfg save];
+    } else if ([key isEqualToString:@"maxHours"] && [value doubleValue] >= 1) {
+        _cfg.meetingMaxHours = [value doubleValue]; [_cfg save];   // applies from the next meeting
+    } else if ([key isEqualToString:@"openNotes"]) {
+        _cfg.openNotesWhenReady = on; [_cfg save];
+    } else if ([key isEqualToString:@"notesShortcut"] && ([str isEqualToString:@""] || [str isEqualToString:@"opt+m"] || [str isEqualToString:@"ctrl+opt+m"])) {
+        _cfg.meetingShortcut = str; [_cfg save];
+        if (str.length) [_hud showMessage:[NSString stringWithFormat:@"Press %@ to start or stop notes", [str isEqualToString:@"opt+m"] ? @"Option + M" : @"Control + Option + M"] for:2];
+    } else if ([key isEqualToString:@"hideCapture"]) {
+        _cfg.hideFromScreenShare = on; [_cfg save];
+        BoloHideFromCapture = on;
+        BoloApplyCapturePrivacy();
+    } else if ([key isEqualToString:@"askAgain"] && str.length) {
+        NSMutableArray *apps = [(_cfg.neverAskApps ?: @[]) mutableCopy];
+        [apps removeObject:str];
+        _cfg.neverAskApps = apps; [_cfg save];
+    } else if ([key isEqualToString:@"notesFolder"] && str.length) {
+        _cfg.notesFolder = [str stringByAbbreviatingWithTildeInPath]; [_cfg save];
+        [_hub reloadIfVisible];
     } else if ([key isEqualToString:@"floatingBar"]) {
         _cfg.showFloatingBar = on; [_cfg save];
         if (on) [_bar show]; else [_bar hide];
@@ -2188,7 +2271,11 @@ static NSString *ReminderStampPath(void) { return [[BoloConfig supportDir] strin
             if ([holders containsObject:_notesApp]) _notesReleasedSince = nil;
             else {
                 if (!_notesReleasedSince) _notesReleasedSince = now;
-                if ([now timeIntervalSinceDate:_notesReleasedSince] >= _cfg.meetingEndGraceSec) [self askToStopNotes];
+                if ([now timeIntervalSinceDate:_notesReleasedSince] >= _cfg.meetingEndGraceSec) {
+                    if ([_cfg.meetingEndAction isEqualToString:@"stop"]) [self stopNotes];
+                    else if ([_cfg.meetingEndAction isEqualToString:@"keep"]) _notesReleasedSince = nil;
+                    else [self askToStopNotes];
+                }
             }
         }
         return;
@@ -2197,7 +2284,8 @@ static NSString *ReminderStampPath(void) { return [[BoloConfig supportDir] strin
     for (NSString *app in holders) {
         if ([_answered containsObject:app] || [_cfg.neverAskApps containsObject:app]) continue;
         if ([now timeIntervalSinceDate:_firstSeen[app]] < _cfg.meetingAskAfterSec) continue;
-        [self askToTakeNotes:app];
+        if (_cfg.autoStartNotes) [self startNotesForApp:app];
+        else [self askToTakeNotes:app];
         break;
     }
 }
@@ -2233,18 +2321,43 @@ static NSString *ReminderStampPath(void) { return [[BoloConfig supportDir] strin
     }];
 }
 
+- (BOOL)notesShortcutMatchesFlags:(CGEventFlags)fl {
+    NSString *sc = _cfg.meetingShortcut ?: @"";
+    if (!sc.length) return NO;
+    BOOL cmd = (fl & kCGEventFlagMaskCommand) != 0, ctrl = (fl & kCGEventFlagMaskControl) != 0;
+    BOOL opt = (fl & kCGEventFlagMaskAlternate) != 0, shift = (fl & kCGEventFlagMaskShift) != 0;
+    if (!opt || cmd || shift) return NO;
+    return [sc isEqualToString:@"ctrl+opt+m"] ? ctrl : ([sc isEqualToString:@"opt+m"] && !ctrl);
+}
+
+- (void)toggleNotesFromShortcut {
+    if (_notesRunning) { [self stopNotes]; return; }
+    NSString *app = nil;
+    for (NSDictionary *h in MicHolders()) { app = BoloMeetingAppName(h[@"bundle"], NULL); if (app) break; }
+    [_meetingCard dismiss]; _meetingCard = nil;
+    [self startNotesForApp:app];
+}
+
 #pragma mark Meeting notes
 
-- (void)startNotesForApp:(NSString *)app {
+- (void)startNotesForApp:(NSString *)app { [self startNotesForApp:app room:NO]; }
+
+// A call on your phone, on speaker beside the Mac: only the microphone is recorded, since the Mac isn't playing the call.
+- (void)startRoomNotes { [_meetingCard dismiss]; _meetingCard = nil; [self startNotesForApp:@"Phone" room:YES]; }
+- (void)hubStartRoomNotes { [self startRoomNotes]; }
+
+- (void)startNotesForApp:(NSString *)app room:(BOOL)room {
     if (_notesRunning) return;
     NSString *folder = [_cfg expand:_cfg.notesFolder];
     NSDateFormatter *f = [NSDateFormatter new]; f.dateFormat = @"yyyy-MM-dd HHmm";
     _notesDir = [folder stringByAppendingPathComponent:[NSString stringWithFormat:@"%@ %@", [f stringFromDate:[NSDate date]], app ?: @"Notes"]];
     [[NSFileManager defaultManager] createDirectoryAtPath:_notesDir withIntermediateDirectories:YES attributes:nil error:nil];
-    NSData *typeJson = [NSJSONSerialization dataWithJSONObject:@{@"type": BoloDefaultMeetingType(app), @"source": @"app"} options:NSJSONWritingPrettyPrinted error:nil];
+    NSMutableDictionary *startInfo = [@{@"type": BoloDefaultMeetingType(app), @"source": @"app"} mutableCopy];
+    if (room) startInfo[@"room"] = @YES;
+    NSData *typeJson = [NSJSONSerialization dataWithJSONObject:startInfo options:NSJSONWritingPrettyPrinted error:nil];
     [typeJson writeToFile:[_notesDir stringByAppendingPathComponent:@"meeting.json"] atomically:YES];
     _micWav = [[WavStream alloc] initWithPath:[_notesDir stringByAppendingPathComponent:@"me.wav"]];
-    _sysWav = [[WavStream alloc] initWithPath:[_notesDir stringByAppendingPathComponent:@"others.wav"]];
+    _sysWav = room ? nil : [[WavStream alloc] initWithPath:[_notesDir stringByAppendingPathComponent:@"others.wav"]];
     WavStream *mic = _micWav, *sys = _sysWav;
     NSString *err = [[AudioIn shared] addSink:^(const float *s, NSUInteger n, double t) { [mic append:s count:n hostTime:t]; }
                                        forKey:@"meeting"];
@@ -2252,9 +2365,10 @@ static NSString *ReminderStampPath(void) { return [[BoloConfig supportDir] strin
     _notesRunning = YES;
     _bar.inMeeting = YES;
     _notesApp = app;
-    _notesTitle = app ?: @"Meeting";
+    _notesTitle = room ? @"Phone on speaker" : app ?: @"Meeting";
     _notesStart = [NSDate date];
     _notesReleasedSince = nil;
+    if (!room) {
     _sysAudio = [SystemAudio new];
     _sysAudio.sink = ^(const float *s, NSUInteger n, double t) { [sys append:s count:n hostTime:t]; };
     [_sysAudio startWithCompletion:^(NSString *sysErr) {
@@ -2264,12 +2378,24 @@ static NSString *ReminderStampPath(void) { return [[BoloConfig supportDir] strin
                        note:sysErr text:nil buttons:@[@"OK"] timeout:20 timeoutChoice:0 handler:nil];
         }
     }];
+    }
     __weak typeof(self) weakSelf = self;
+    // Whisper stays loaded for the whole call and hears it in pieces as it goes, so the transcript is
+    // nearly done by the time you stop. Dictation goes first whenever you use it mid-call.
+    if (!_server) _server = [[BoloWhisperServer alloc] initWithConfig:_cfg];
+    _serverIdleGen++;
+    [_server startIfNeeded];
+    NSString *lang = [_cfg effectiveMeetingLanguage];
+    _micChunker = [[BoloMeetingChunker alloc] initWithConfig:_cfg server:_server wavPath:mic.path language:lang];
+    _sysChunker = sys ? [[BoloMeetingChunker alloc] initWithConfig:_cfg server:_server wavPath:sys.path language:lang] : nil;
+    BOOL (^yield)(void) = ^BOOL { typeof(self) me = weakSelf; return me ? me->_dictating : NO; };
+    _micChunker.shouldYield = yield; _sysChunker.shouldYield = yield;
+    _chunkTimer = [NSTimer scheduledTimerWithTimeInterval:30 repeats:YES block:^(__unused NSTimer *t) { [weakSelf catchUpMeeting]; }];
     _notesCapTimer = [NSTimer scheduledTimerWithTimeInterval:_cfg.meetingMaxHours * 3600 repeats:NO block:^(__unused NSTimer *t) {
         [weakSelf stopNotes];
     }];
     [self refreshStatusIcon];
-    [_hud showMessage:[NSString stringWithFormat:@"Taking notes%@", app ? [@" for " stringByAppendingString:app] : @""] for:2];
+    [_hud showMessage:room ? @"Taking notes. Keep the phone on speaker near the Mac" : [NSString stringWithFormat:@"Taking notes%@", app ? [@" for " stringByAppendingString:app] : @""] for:2];
     [_chip showTitle:_notesTitle start:_notesStart onStop:^{ [weakSelf stopNotes]; }];
     [_hub reloadIfVisible];
     [self showCueCardForApp:app];
@@ -2296,9 +2422,23 @@ static NSString *ReminderStampPath(void) { return [[BoloConfig supportDir] strin
     }];
 }
 
+- (void)catchUpMeeting {
+    if (_chunkBusy || _dictating || !_notesRunning) return;
+    _chunkBusy = YES;
+    BoloMeetingChunker *mic = _micChunker, *sys = _sysChunker;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        [mic catchUp];
+        [sys catchUp];
+        dispatch_async(dispatch_get_main_queue(), ^{ self->_chunkBusy = NO; });
+    });
+}
+
 - (void)stopNotes {
     if (!_notesRunning) return;
     _notesRunning = NO;
+    [_chunkTimer invalidate]; _chunkTimer = nil;
+    BoloMeetingChunker *micChunker = _micChunker, *sysChunker = _sysChunker;
+    _micChunker = _sysChunker = nil;
     _bar.inMeeting = NO;
     [_notesCapTimer invalidate]; _notesCapTimer = nil;
     [_endCard dismiss]; _endCard = nil;
@@ -2317,15 +2457,25 @@ static NSString *ReminderStampPath(void) { return [[BoloConfig supportDir] strin
     [_chip hide];
     [_hub reloadIfVisible];
 
-    double offsetMs = (mic.firstHostTime >= 0 && sys.firstHostTime >= 0) ? (sys.firstHostTime - mic.firstHostTime) * 1000 : 0;
+    double offsetMs = (sys && mic.firstHostTime >= 0 && sys.firstHostTime >= 0) ? (sys.firstHostTime - mic.firstHostTime) * 1000 : 0;
     [self transcribeNotesInDir:dir app:app start:start end:end micPath:mic.path sysPath:sys.path
-                     micFrames:mic.frames sysFrames:sys.frames offsetMs:offsetMs recovered:NO];
+                     micFrames:mic.frames sysFrames:sys.frames offsetMs:offsetMs recovered:NO
+                    micChunker:micChunker sysChunker:sysChunker];
+}
+
+// Which step of making the notes a meeting is on, so the Notes page can show it. The process id marks it
+// as live: a stage left behind by a Bolo that quit halfway is ignored.
+static void SetNotesStage(NSString *dir, NSString *_Nullable stage) {
+    BoloSetMeetingInfo(dir, @"stage", stage);
+    BoloSetMeetingInfo(dir, @"stagePid", stage ? @(getpid()) : nil);
+    BoloSetMeetingInfo(dir, @"stageAt", stage ? @([NSDate date].timeIntervalSince1970) : nil);
 }
 
 // Shared by a meeting that just ended and one recovered after Bolo stopped mid-meeting.
 - (void)transcribeNotesInDir:(NSString *)dir app:(NSString *)app start:(NSDate *)start end:(NSDate *)end
                      micPath:(NSString *)micPath sysPath:(NSString *)sysPath micFrames:(NSUInteger)micFrames
-                   sysFrames:(NSUInteger)sysFrames offsetMs:(double)offsetMs recovered:(BOOL)recovered {
+                   sysFrames:(NSUInteger)sysFrames offsetMs:(double)offsetMs recovered:(BOOL)recovered
+                  micChunker:(BoloMeetingChunker *)micChunker sysChunker:(BoloMeetingChunker *)sysChunker {
     BoloConfig *cfg = _cfg;
     // Uses the same background Whisper as dictation, kept loaded until every meeting in the queue is done.
     if (!_server) _server = [[BoloWhisperServer alloc] initWithConfig:_cfg];
@@ -2333,14 +2483,70 @@ static NSString *ReminderStampPath(void) { return [[BoloConfig supportDir] strin
     [_server startIfNeeded];
     _notesTranscribing++;
     BoloWhisperServer *server = _server;
+    SetNotesStage(dir, @"transcript");
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSString *lang = [cfg effectiveMeetingLanguage];
-        NSString *e1 = nil, *e2 = nil;
-        NSArray *meSegs = micFrames > kRate ? BoloTranscribeMeetingAudio(cfg, server, micPath, lang, &e1) : @[];
-        NSArray *otherSegs = sysFrames > kRate ? BoloTranscribeMeetingAudio(cfg, server, sysPath, lang, &e2) : @[];
-        meSegs = DropQuiet(meSegs ?: @[], micPath);
-        otherSegs = DropQuiet(otherSegs ?: @[], sysPath);
-        NSArray *merged = BoloMergeSegments(meSegs, otherSegs, offsetMs);
+        double t0 = NSProcessInfo.processInfo.systemUptime;
+        __block NSString *e1 = nil, *e2 = nil;
+        __block NSArray *meSegs = @[], *otherSegs = @[];
+        // Both sides at once. Most of each is already heard; a chunker that lost Whisper mid-call
+        // returns nil and that side is done from the whole file instead.
+        dispatch_group_t g = dispatch_group_create();
+        dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+        if (micFrames > kRate) dispatch_group_async(g, q, ^{
+            NSString *e = nil;
+            meSegs = [micChunker finish] ?: BoloTranscribeMeetingAudio(cfg, server, micPath, lang, &e);
+            e1 = e;
+        });
+        if (sysFrames > kRate) dispatch_group_async(g, q, ^{
+            NSString *e = nil;
+            otherSegs = [sysChunker finish] ?: BoloTranscribeMeetingAudio(cfg, server, sysPath, lang, &e);
+            e2 = e;
+        });
+        // Meanwhile, tell the other side's voices apart, so the transcript can say Others 1, Others 2.
+        // In room mode everyone is on the microphone, so that's the track to split.
+        BOOL room = [BoloMeetingInfo(dir)[@"room"] boolValue];
+        __block NSArray *voiceTurns = nil, *roomTurns = nil;
+        if (room && micFrames > kRate * 10 && BoloVoiceSplitInstalled()) dispatch_group_async(g, q, ^{
+            NSString *e = nil;
+            roomTurns = BoloVoiceTurns(micPath, &e);
+            if (e) PasteLog([@"room voice split: " stringByAppendingString:e]);
+        });
+        if (!room && sysFrames > kRate * 10 && BoloVoiceSplitInstalled()) dispatch_group_async(g, q, ^{
+            NSString *e = nil;
+            voiceTurns = BoloVoiceTurns(sysPath, &e);
+            if (e) PasteLog([@"voice split: " stringByAppendingString:e]);
+        });
+        dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
+        NSArray *merged;
+        NSString *roomMe = nil;
+        double roomScore = 0;
+        if (room) {
+            // Which voice is you: the one whose voiceprint is closest to recordings Bolo knows are you.
+            // The phone is quieter than you are, so quiet lines are kept rather than dropped as bleed.
+            NSNumber *mine = nil;
+            NSString *helper = [[NSBundle mainBundle] pathForAuxiliaryExecutable:@"bolo-voiceprint"];
+            NSString *ref = [NSTemporaryDirectory() stringByAppendingPathComponent:@"bolo-my-voice.wav"];
+            if (roomTurns.count && helper &&
+                BoloBuildVoiceReference([cfg expand:cfg.notesFolder], BoloVoiceClipsDir(), ref, 60) > 0) {
+                NSString *e = nil;
+                NSArray *me = BoloVoiceprints(helper, ref, nil, &e)[@"all"];
+                NSDictionary *prints = me ? BoloVoiceprints(helper, micPath, BoloVoiceGroups(roomTurns, 60000), &e) : nil;
+                NSString *pick = prints ? BoloPickMyVoice(prints, me, &roomScore) : nil;
+                if (pick) mine = @([[pick substringFromIndex:1] integerValue]);
+                if (e) PasteLog([@"room voiceprints: " stringByAppendingString:e]);
+                [[NSFileManager defaultManager] removeItemAtPath:ref error:nil];
+            }
+            roomMe = mine ? @"found" : roomTurns.count ? @"unsure" : @"unsplit";
+            merged = BoloRoomSegments(meSegs ?: @[], roomTurns, mine);
+            PasteLog([NSString stringWithFormat:@"room notes: %lu voices, you %@ (best match %.2f)", (unsigned long)[BoloVoiceGroups(roomTurns ?: @[], 0) count], roomMe, roomScore]);
+        } else {
+            otherSegs = BoloAssignVoices(otherSegs ?: @[], voiceTurns);
+            meSegs = DropQuiet(meSegs ?: @[], micPath);
+            otherSegs = DropQuiet(otherSegs ?: @[], sysPath);
+            merged = BoloMergeSegments(meSegs, otherSegs, offsetMs);
+        }
+        double transcriptWait = NSProcessInfo.processInfo.systemUptime - t0;
         // Kept for voice measurements: exact speaking times and how far the two recordings are apart.
         [[NSJSONSerialization dataWithJSONObject:merged options:0 error:nil] writeToFile:[dir stringByAppendingPathComponent:@"segments.json"] atomically:YES];
         NSMutableDictionary *info = [@{@"type": BoloMeetingTypeInDir(dir, app), @"source": @"app"} mutableCopy];
@@ -2348,18 +2554,33 @@ static NSString *ReminderStampPath(void) { return [[BoloConfig supportDir] strin
         NSDictionary *prev = old ? [NSJSONSerialization JSONObjectWithData:old options:0 error:nil] : nil;
         if ([prev isKindOfClass:[NSDictionary class]]) [info addEntriesFromDictionary:prev];
         info[@"othersOffsetMs"] = @(offsetMs);
+        if (roomMe) { info[@"roomMe"] = roomMe; info[@"roomMatch"] = @(round(roomScore * 100) / 100); }
+        info[@"transcriptWaitSec"] = @(round(transcriptWait * 10) / 10);   // time from stop to transcript, to see what chunking saves
         [[NSJSONSerialization dataWithJSONObject:info options:NSJSONWritingPrettyPrinted error:nil] writeToFile:[dir stringByAppendingPathComponent:@"meeting.json"] atomically:YES];
         NSString *title = app ? [NSString stringWithFormat:@"%@ call", app] : @"Meeting notes";
         NSString *md = BoloTranscriptMarkdown(title, start, end, merged);
         NSString *transcriptPath = [dir stringByAppendingPathComponent:@"transcript.md"];
         [md writeToFile:transcriptPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        NSString *summaryPath = nil, *summaryErr = nil, *coachErr = nil;
-        if (cfg.summarizeWithClaude && merged.count) {
-            summaryPath = WriteStructuredSummary(cfg, dir, md, &summaryErr);
-        }
+        SetNotesStage(dir, merged.count ? @"notes" : nil);
+        // The summary and the coaching are separate Claude calls that don't need each other, so they run side by side.
+        __block NSString *summaryPath = nil, *summaryErr = nil, *coachErr = nil;
+        __block BOOL coached = NO;
         // Personal calls get notes only. Everything else is coached as its type (contributing unless changed later).
         NSString *type = BoloMeetingTypeInDir(dir, app);
-        BOOL coached = cfg.autoCoach && BoloMeetingTypeIsCoached(type) && merged.count && WriteCoachReport(cfg, dir, md, type, &coachErr);
+        dispatch_group_t notes = dispatch_group_create();
+        if (cfg.summarizeWithClaude && merged.count) dispatch_group_async(notes, q, ^{
+            NSString *e = nil;
+            summaryPath = WriteStructuredSummary(cfg, dir, md, &e);
+            summaryErr = e;
+        });
+        BOOL knowsMe = !room || [roomMe isEqualToString:@"found"];   // coaching is about your lines, so it needs to know which they are
+        if (cfg.autoCoach && knowsMe && BoloMeetingTypeIsCoached(type) && merged.count) dispatch_group_async(notes, q, ^{
+            NSString *e = nil;
+            coached = WriteCoachReport(cfg, dir, md, type, &e);
+            coachErr = e;
+        });
+        dispatch_group_wait(notes, DISPATCH_TIME_FOREVER);
+        SetNotesStage(dir, nil);
         if (merged.count) BoloTrackFeature(cfg, @"meeting_notes");
         if (coached) BoloTrackFeature(cfg, @"meeting_coached");
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -2374,6 +2595,10 @@ static NSString *ReminderStampPath(void) { return [[BoloConfig supportDir] strin
             NSString *body = recovered ? @"Bolo stopped before this meeting was saved. The recording was recovered and transcribed." : coached ? @"Transcript, summary and coaching are saved."
                            : summaryPath ? @"Transcript and summary are saved." : @"Transcript is saved.";
             [self->_hub reloadIfVisible];
+            if (cfg.openNotesWhenReady && !recovered) {
+                [self->_hub showMeetingInDir:dir];
+                if (!problems.count) return;   // the page is already open, so the card would only repeat it
+            }
             [Card showTitle:[NSString stringWithFormat:@"Notes ready: %@", title] body:body
                        note:problems.count ? [problems componentsJoinedByString:@"\n"] : nil text:nil
                     buttons:@[@"Open", @"Close"] timeout:0 timeoutChoice:1 handler:^(NSInteger choice) {
@@ -2388,7 +2613,6 @@ static NSString *ReminderStampPath(void) { return [[BoloConfig supportDir] strin
 - (void)recoverUnfinishedNotes {
     NSString *folder = [_cfg expand:_cfg.notesFolder];
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSDateFormatter *f = [NSDateFormatter new]; f.dateFormat = @"yyyy-MM-dd HHmm";
     for (NSString *name in [fm contentsOfDirectoryAtPath:folder error:nil]) {
         NSString *dir = [folder stringByAppendingPathComponent:name];
         if ([fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"transcript.md"]]) continue;
@@ -2396,6 +2620,17 @@ static NSString *ReminderStampPath(void) { return [[BoloConfig supportDir] strin
         BOOL fixed = BoloRepairWav(mic, (int)kRate);
         fixed = BoloRepairWav(sys, (int)kRate) || fixed;
         if (!fixed) continue;
+        [self transcribeSavedMeetingInDir:dir recovered:YES];
+    }
+}
+
+// A meeting folder whose recordings are on disk but were never turned into notes.
+- (void)transcribeSavedMeetingInDir:(NSString *)dir recovered:(BOOL)recovered {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSDateFormatter *f = [NSDateFormatter new]; f.dateFormat = @"yyyy-MM-dd HHmm";
+    NSString *name = dir.lastPathComponent;
+    NSString *mic = [dir stringByAppendingPathComponent:@"me.wav"], *sys = [dir stringByAppendingPathComponent:@"others.wav"];
+    {
         unsigned long long mb = [[fm attributesOfItemAtPath:mic error:nil] fileSize], sb = [[fm attributesOfItemAtPath:sys error:nil] fileSize];
         NSDate *start = name.length >= 15 ? [f dateFromString:[name substringToIndex:15]] : nil;
         NSDate *end = [[fm attributesOfItemAtPath:mic error:nil] fileModificationDate] ?: [NSDate date];
@@ -2403,8 +2638,18 @@ static NSString *ReminderStampPath(void) { return [[BoloConfig supportDir] strin
         if ([app isEqualToString:@"Notes"]) app = nil;
         [self transcribeNotesInDir:dir app:app start:start ?: end end:end micPath:mic sysPath:sys
                          micFrames:mb > 44 ? (NSUInteger)((mb - 44) / 2) : 0 sysFrames:sb > 44 ? (NSUInteger)((sb - 44) / 2) : 0
-                          offsetMs:0 recovered:YES];
+                          offsetMs:0 recovered:recovered
+                        micChunker:nil sysChunker:nil];
     }
+}
+
+- (void)hubTranscribeMeetingInDir:(NSString *)dir {
+    if (_notesRunning && [[_notesDir stringByStandardizingPath] isEqualToString:[dir stringByStandardizingPath]]) return;
+    NSDictionary *info = BoloMeetingInfo(dir);
+    if ([info[@"stage"] isKindOfClass:[NSString class]] && [info[@"stagePid"] intValue] == getpid()) return;   // already on it
+    BoloRepairWav([dir stringByAppendingPathComponent:@"me.wav"], (int)kRate);
+    BoloRepairWav([dir stringByAppendingPathComponent:@"others.wav"], (int)kRate);
+    [self transcribeSavedMeetingInDir:dir recovered:NO];
 }
 
 // Whisper invents short phrases ("Thank you.") over silence; drop those.
@@ -2469,7 +2714,10 @@ static NSString *LangName(NSString *code) {
     [menu addItem:[self item:@"Paste last transcript   (Ctrl+Cmd+V)" action:@selector(pasteLast)]];
     [menu addItem:NSMenuItem.separatorItem];
     if (_notesRunning) [menu addItem:[self item:@"Stop notes" action:@selector(stopNotes)]];
-    else [menu addItem:[self item:@"Start notes now" action:@selector(startNotesManually)]];
+    else {
+        [menu addItem:[self item:@"Start notes now" action:@selector(startNotesManually)]];
+        [menu addItem:[self item:@"Start notes for a phone on speaker" action:@selector(startRoomNotes)]];
+    }
     NSMenuItem *detect = [self item:@"Detect meetings and ask" action:@selector(toggleDetection)];
     detect.state = _cfg.meetingDetection ? NSControlStateValueOn : NSControlStateValueOff;
     [menu addItem:detect];
@@ -2597,7 +2845,7 @@ static void RenderPill(PillView *v, NSString *path, NSColor *bg) {
 - (void)hubSetModel:(NSString *)m forTransformAtIndex:(NSUInteger)i {}
 - (NSString *)hubSummaryModel { return @"sonnet"; }
 - (void)hubSetSummaryModel:(NSString *)m {}
-- (NSDictionary *)hubNotesState { return @{@"running": @(!self.emptyMode && !self.idle), @"title": @"Zoom", @"start": [NSDate dateWithTimeIntervalSinceNow:-754]}; }
+- (NSDictionary *)hubNotesState { return @{@"running": @(!self.emptyMode && !self.idle && !getenv("BOLO_NOTES_IDLE")), @"title": @"Zoom", @"start": [NSDate dateWithTimeIntervalSinceNow:-754]}; }
 - (void)hubStartNotes {}
 - (void)hubStopNotes {}
 - (NSString *)hubNotesFolder { return self.emptyMode ? @"build/pill-preview/no-notes" : @"build/pill-preview/sample-notes"; }
@@ -2613,6 +2861,7 @@ static void RenderPill(PillView *v, NSString *path, NSColor *bg) {
 - (void)hubSetBarEdge:(NSString *)edge position:(double)position {}
 - (void)hubRegenerateSummaryInDir:(NSString *)dir completion:(void (^)(NSString *))done { done(nil); }
 - (void)hubAsk:(NSString *)q meetings:(NSArray *)m completion:(void (^)(NSDictionary *, NSString *))done { done(nil, nil); }
+- (void)hubOrganiseMeetings:(NSArray *)m folders:(NSArray *)f completion:(void (^)(NSArray<NSDictionary *> *_Nullable, NSString *_Nullable))done { done(@[], nil); }
 - (NSString *)hubCoachModel { return @"sonnet"; }
 - (void)hubSetCoachModel:(NSString *)m {}
 - (NSString *)hubStartRep { return nil; }
@@ -2644,11 +2893,15 @@ static void RenderPill(PillView *v, NSString *path, NSColor *bg) {
              @"aiEngine": getenv("BOLO_ENGINE") ? @(getenv("BOLO_ENGINE")) : @"claude", @"aiProblem": @"",
              @"ollamaModel": @"", @"ollamaModels": @[@"llama3.2:3b", @"qwen2.5:7b"],
              @"userName": getenv("BOLO_SETUP_PREVIEW") ? @"" : @"Asha", @"userRole": getenv("BOLO_SETUP_PREVIEW") ? @"" : @"Freelancer",
-             @"userGoals": @"", @"onboarded": @YES, @"analytics": @YES};
+             @"userGoals": @"", @"onboarded": @YES, @"analytics": @YES,
+             @"autoStart": @NO, @"endAction": @"ask", @"maxHours": @2, @"openNotes": @NO, @"notesShortcut": @"opt+m",
+             @"hideCapture": @NO, @"neverAsk": @[@"WhatsApp", @"FaceTime"], @"notesFolder": @"~/Documents/Bolo Notes"};
 }
 - (void)hubSetSetting:(NSString *)key value:(id)value {}
 - (NSString *)hubDeleteDictationAt:(NSDate *)time text:(NSString *)text { return nil; }
 - (NSString *)hubTrashMeetingInDir:(NSString *)dir { return nil; }
+- (void)hubTranscribeMeetingInDir:(NSString *)dir {}
+- (void)hubStartRoomNotes {}
 - (void)hubCoachMeetingInDir:(NSString *)dir completion:(void (^)(NSString *))done { done(nil); }
 @end
 

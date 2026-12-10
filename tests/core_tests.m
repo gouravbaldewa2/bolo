@@ -108,7 +108,7 @@ int main(int argc, const char *argv[]) {
                                   @"action_items": @[@{@"text": @"Send the deck", @"owner": @"Me", @"kind": @"todo"},
                                                      @{@"text": @"Check finance", @"owner": @"Unassigned", @"kind": @"inferred"}]};
             NSString *tr = @"**[00:00:05] Others:** Let's do forty a seat.\n\n**[00:00:09] Me:** Agreed.\n";
-            NSString *md = BoloMeetingMarkdown(@"Pricing review", @"Monday", sum, nil, @"Push for annual plans.", tr, @"Priya");
+            NSString *md = BoloMeetingMarkdown(@"Pricing review", @"Monday", sum, nil, @"Push for annual plans.", tr, @{@"Others": @"Priya"});
             CheckTrue(@"Markdown has one title, the summary, my notes and a named transcript",
                       [md hasPrefix:@"# Pricing review\n\n_Monday_"] && [md componentsSeparatedByString:@"# Pricing review"].count == 2
                       && [md containsString:@"## My notes\n\nPush for annual plans."] && [md containsString:@"[00:00:05] Priya: Let's do forty"]
@@ -167,6 +167,14 @@ int main(int argc, const char *argv[]) {
         CheckTrue(@"words per minute from timed rows only (6 words in 4 s = 90)", [st[@"wpm"] integerValue] == 90);
         CheckTrue(@"streak is today + yesterday", [st[@"streak"] integerValue] == 2);
         CheckTrue(@"default transforms: Polish only", [BoloConfig new].transforms.count == 1);
+        {   // Notetaker settings start cautious: ask first, never record without a yes, nothing hidden or bound.
+            BoloConfig *nc = [BoloConfig new];
+            Check(@"notetaker: call end asks first", nc.meetingEndAction, @"ask");
+            CheckTrue(@"notetaker: no auto start, no auto open, not hidden",
+                      !nc.autoStartNotes && !nc.openNotesWhenReady && !nc.hideFromScreenShare);
+            Check(@"notetaker: shortcut off", nc.meetingShortcut, @"");
+            CheckTrue(@"notetaker: two hour cap", nc.meetingMaxHours == 2);
+        }
 
         printf("-- Learning from edits\n");
         NSString *dict = @"Can you re-open the ticket? And mujhe baada sakte ho ki kya karna hai phil?";
@@ -205,6 +213,97 @@ int main(int argc, const char *argv[]) {
         CheckTrue(@"markdown has headings, nested bullets and to-dos", [smd containsString:@"## Launch timing"] &&
                   [smd containsString:@"  - Pricing still open (00:02:10)"] && [smd containsString:@"- [ ] Write release notes (Priya) (00:01:09)"]);
         CheckTrue(@"garbage reply rejected", BoloParseSummaryJSON(@"I couldn't do that.") == nil);
+        {   // Room mode: one mic, voiceprints decide which voice is you.
+            NSMutableString *line = [NSMutableString stringWithString:@"v1"];
+            for (int i = 0; i < 10; i++) [line appendFormat:@" %d.5", i];
+            NSDictionary *vp = BoloParseVoiceprints([NSString stringWithFormat:@"loading model...\n%@\nv2 1 2 3\n", line]);
+            CheckTrue(@"voiceprints parsed, log lines skipped", vp.count == 1 && [vp[@"v1"] count] == 10 && [vp[@"v1"][3] doubleValue] == 3.5);
+            CheckTrue(@"cosine of a vector with itself is 1", fabs(BoloCosine(@[@1, @2, @3], @[@2, @4, @6]) - 1) < 1e-9 && BoloCosine(@[@1, @0], @[@0, @1]) == 0);
+            NSArray *mine = @[@1, @0, @0];
+            double score = 0;
+            NSString *pick = BoloPickMyVoice(@{@"v0": @[@0.1, @1, @0], @"v1": @[@0.95, @0.2, @0.1], @"v2": @[@0.3, @0.2, @1]}, mine, &score);
+            CheckTrue(@"the closest voice is you", [pick isEqualToString:@"v1"] && score > 0.9);
+            CheckTrue(@"no voice close enough: nobody is you", BoloPickMyVoice(@{@"v0": @[@0.5, @1, @0], @"v1": @[@0.4, @0.2, @1]}, mine, NULL) == nil);
+            CheckTrue(@"two voices equally close: not sure, nobody is you", BoloPickMyVoice(@{@"v0": @[@1, @0.1, @0], @"v1": @[@1, @0, @0.1]}, mine, NULL) == nil);
+            NSArray *turns = @[@{@"start": @0, @"end": @5000, @"voice": @3}, @{@"start": @5000, @"end": @9000, @"voice": @1},
+                               @{@"start": @9000, @"end": @20000, @"voice": @3}, @{@"start": @20000, @"end": @25000, @"voice": @2}];
+            NSDictionary *groups = BoloVoiceGroups(turns, 8000);
+            CheckTrue(@"each voice's longest turns, up to the cap", [groups[@"v3"] count] == 1 && [groups[@"v3"][0][0] integerValue] == 9000 && [groups[@"v1"] count] == 1);
+            NSArray *segs = @[@{@"start": @500, @"end": @4000, @"text": @"Hi, it's me."}, @{@"start": @6000, @"end": @8000, @"text": @"Hello from the phone."},
+                              @{@"start": @10000, @"end": @15000, @"text": @"Great."}, @{@"start": @21000, @"end": @24000, @"text": @"Second caller here."}];
+            NSArray *room = BoloRoomSegments(segs, turns, @3);
+            CheckTrue(@"room: your voice is Me, two callers are Others 1 and 2", [room[0][@"speaker"] isEqualToString:@"Me"] && [room[2][@"speaker"] isEqualToString:@"Me"] &&
+                      [room[1][@"voice"] integerValue] == 1 && [room[3][@"voice"] integerValue] == 2 && [room[3][@"speaker"] isEqualToString:@"Others"]);
+            NSArray *oneCaller = BoloRoomSegments([segs subarrayWithRange:NSMakeRange(0, 3)], turns, @3);
+            CheckTrue(@"room: a single caller is just Others", [oneCaller[1][@"voice"] integerValue] == 0 && [oneCaller[1][@"speaker"] isEqualToString:@"Others"]);
+            NSArray *unknown = BoloRoomSegments(segs, turns, nil);
+            CheckTrue(@"room: when you can't be recognised, every voice is numbered", [unknown[0][@"speaker"] isEqualToString:@"Others"] && [unknown[0][@"voice"] integerValue] == 1 &&
+                      [unknown[3][@"voice"] integerValue] == 3);
+            NSString *md = BoloTranscriptMarkdown(@"T", [NSDate date], [NSDate date], room);
+            CheckTrue(@"room transcript reads Me and Others N", [md containsString:@"Me:** Hi, it's me."] && [md containsString:@"Others 2:** Second caller here."]);
+        }
+        {   // Others 1, Others 2: the splitter's turns become numbered voices on the transcript.
+            NSArray *turns = BoloParseVoiceTurns(@"Started\n0.031 -- 6.545 speaker_01\n6.815 -- 13.160 speaker_00\n13.312 -- 19.994 speaker_01\nDuration : 20 s\n");
+            CheckTrue(@"voice turns parsed", turns.count == 3 && [turns[1][@"start"] integerValue] == 6815 && [turns[2][@"voice"] integerValue] == 1);
+            NSArray *segs = @[@{@"start": @200, @"end": @6000, @"text": @"Hello all."}, @{@"start": @7000, @"end": @12500, @"text": @"Hi there."},
+                              @{@"start": @14000, @"end": @19000, @"text": @"Back to me."}, @{@"start": @20500, @"end": @21000, @"text": @"Okay."}];
+            NSArray *v = BoloAssignVoices(segs, turns);
+            CheckTrue(@"voices numbered by first speaking, near-miss line kept", [v[0][@"voice"] integerValue] == 1 && [v[1][@"voice"] integerValue] == 2 &&
+                      [v[2][@"voice"] integerValue] == 1 && [v[3][@"voice"] integerValue] == 1);
+            CheckTrue(@"one voice only: left as Others", BoloAssignVoices(segs, @[@{@"start": @0, @"end": @30000, @"voice": @0}]) == segs);
+            NSString *md = BoloTranscriptMarkdown(@"T", [NSDate date], [NSDate date], BoloMergeSegments(@[], v, 0));
+            CheckTrue(@"transcript says Others 1 and Others 2", [md containsString:@"Others 1:** Hello all."] && [md containsString:@"Others 2:** Hi there."]);
+            NSString *named = BoloReadableTranscript(md, BoloSpeakerNames(@{@"voiceNames": @{@"Others 2": @"Rahul"}}));
+            CheckTrue(@"a named voice replaces its number only", [named containsString:@"] Rahul: Hi there."] && [named containsString:@"] Others 1: Hello all."]);
+        }
+        {   // Action items grouped by person, when and topic.
+            NSArray *acts = @[@{@"text": @"Send deck", @"owner": @"Others 2", @"kind": @"todo", @"due_date": @"2026-12-11", @"topic": @"Launch"},
+                              @{@"text": @"Book room", @"owner": @"Me", @"kind": @"todo", @"due_date": @"2026-12-09", @"topic": @"Logistics"},
+                              @{@"text": @"Decide price", @"owner": @"Unassigned", @"kind": @"inferred", @"due_date": @"", @"topic": @"Pricing?"},
+                              @{@"text": @"Write notes", @"owner": @"Others 12", @"kind": @"todo", @"due_date": @"2027-01-30", @"topic": @"Launch"}];
+            NSDateComponents *dc = [NSDateComponents new]; dc.year = 2026; dc.month = 12; dc.day = 10; dc.hour = 15;
+            NSDate *today = [NSCalendar.currentCalendar dateFromComponents:dc];
+            NSDictionary *names = @{@"Others 2": @"Priya"};
+            NSArray *byPerson = BoloActionGroups(acts, @"person", today, nil, names, NO);
+            CheckTrue(@"by person: Mine first, named people, Nobody yet last",
+                      [[byPerson valueForKey:@"title"] isEqualToArray:@[@"Mine", @"Priya", @"Others 12", @"Nobody yet"]]);
+            NSArray *byWhen = BoloActionGroups(acts, @"when", today, nil, names, NO);
+            CheckTrue(@"by when: overdue, next 7 days, later, no date", [[byWhen valueForKey:@"title"] isEqualToArray:@[@"Overdue", @"Next 7 days", @"Later", @"No date said"]]);
+            NSArray *byTopic = BoloActionGroups(acts, @"topic", today, @[@"Launch", @"Logistics"], names, NO);
+            CheckTrue(@"by topic: section order, unknown topics under Other", [[byTopic valueForKey:@"title"] isEqualToArray:@[@"Launch", @"Logistics", @"Other"]] &&
+                      [byTopic[0][@"items"] count] == 2);
+            CheckTrue(@"just mine", [BoloActionGroups(acts, @"person", today, nil, names, YES) count] == 1);
+            Check(@"names swap in, Others 1 never catches Others 12",
+                  BoloApplySpeakerNames(@"Others 1 asks Others 12 and Others 1.", @{@"Others 1": @"Priya"}), @"Priya asks Others 12 and Priya.");
+            {
+                NSString *tr = @"**[00:00:01] Me:** hi\n**[00:00:02] Others 1:** hello\n**[00:00:05] Others 3:** yes\n";
+                CheckTrue(@"notes in step with the transcript", !BoloNotesOutOfStep(@"Others 1 and Others 3 agreed. Me too.", tr));
+                CheckTrue(@"notes naming a voice the transcript lost are out of step", BoloNotesOutOfStep(@"Others 13 will send it", tr));
+                CheckTrue(@"notes with no voices are fine", !BoloNotesOutOfStep(@"Gourav will send it", tr));
+                CheckTrue(@"plain transcript lines count too", !BoloNotesOutOfStep(@"Others 2", @"[00:00:02] Others 2: hello"));
+            }
+            NSDictionary *ps = BoloParseSummaryJSON(@"{\"overview\": \"x\", \"action_items\": [{\"text\": \"Send it\", \"due\": \"by Thursday\", \"due_date\": \"Thursday\", \"topic\": \"Launch\"}]}");
+            CheckTrue(@"due words kept, a due date that isn't a date dropped", [ps[@"action_items"][0][@"due"] isEqualToString:@"by Thursday"] &&
+                      [ps[@"action_items"][0][@"due_date"] isEqualToString:@""]);
+        }
+        CheckTrue(@"no folder suggestion when Claude gives none", [sum[@"folder_suggestion"] isEqualToString:@""]);
+        Check(@"folder suggestion tidied", BoloParseSummaryJSON(@"{\"overview\": \"x\", \"folder\": \" Acme/Pricing \"}")[@"folder_suggestion"], @"Acme Pricing");
+        {   // Notes depth follows the meeting's length.
+            Check(@"shape: 8 min call is a quick recap", BoloSummaryShape(@"**[00:00:01] Me:** hi\n\n**[00:08:10] Others:** bye")[@"tier"], @"short");
+            Check(@"shape: 30 min call is medium", BoloSummaryShape(@"**[00:30:00] Me:** ok")[@"tier"], @"medium");
+            NSDictionary *lg = BoloSummaryShape(@"**[01:30:00] Me:** ok");
+            CheckTrue(@"shape: 90 min call is long with more room", [lg[@"tier"] isEqualToString:@"long"] && [lg[@"bulletsMax"] integerValue] == 8 &&
+                      [lg[@"sectionsMax"] integerValue] >= 6);
+            Check(@"shape: no timestamps falls back to text length", BoloSummaryShape([@"" stringByPaddingToLength:60000 withString:@"a" startingAtIndex:0])[@"tier"], @"long");
+        }
+        {   // Organise into folders: only real meetings, each once, with a folder name.
+            NSArray *ms = @[@{@"dir": @"/a", @"title": @"Pricing review"}, @{@"dir": @"/b", @"title": @"Standup"}, @{@"dir": @"/c", @"title": @"1:1"}];
+            NSArray *plan = BoloParseFolderPlan(@"Sure:\n{\"assignments\": [{\"meeting\": 1, \"folder\": \"Acme\"}, {\"meeting\": 1, \"folder\": \"Other\"}, "
+                                                @"{\"meeting\": 7, \"folder\": \"Ghost\"}, {\"meeting\": 2, \"folder\": \"\"}, {\"meeting\": 3, \"folder\": \"Team\"}]}", ms);
+            CheckTrue(@"folder plan: duplicates, unknown and empty dropped", plan.count == 2 && [plan[0][@"dir"] isEqualToString:@"/a"] &&
+                      [plan[0][@"folder"] isEqualToString:@"Acme"] && [plan[1][@"dir"] isEqualToString:@"/c"]);
+            CheckTrue(@"folder plan: garbage rejected", BoloParseFolderPlan(@"no idea", ms) == nil);
+        }
 
         printf("-- Ask across meetings\n");
         NSString *root = [NSTemporaryDirectory() stringByAppendingPathComponent:@"bolo-ask-test"];
@@ -908,10 +1007,22 @@ int main(int argc, const char *argv[]) {
                            @"**[00:00:20] Me:** Okay, we also need someone to update the onboarding emails.\n";
             NSString *e1 = nil;
             NSDate *t1 = [NSDate date];
-            NSDictionary *st = BoloSummarizeStructured(cfg, tx, &e1);
+            NSDictionary *st = BoloSummarizeStructured(cfg, tx, @[@"Beta launch"], &e1);
             printf("%s  structured summary in %.1fs%s\n%s\n", st ? "PASS" : "FAIL", -[t1 timeIntervalSinceNow],
                    e1 ? [@" error: " stringByAppendingString:e1].UTF8String : "", st ? BoloSummaryMarkdown(st).UTF8String : "");
             if (!st) failures++;
+            printf("     folder suggestion: \"%s\"\n", [st[@"folder_suggestion"] UTF8String] ?: "");
+            {
+                NSString *eo = nil;
+                NSArray *items = @[@{@"dir": @"/x1", @"title": @"Acme pricing review", @"overview": @"Went through Acme's enterprise pricing and the discount they asked for."},
+                                   @{@"dir": @"/x2", @"title": @"Acme onboarding check-in", @"overview": @"Acme's team walked through onboarding problems with the new workspace."},
+                                   @{@"dir": @"/x3", @"title": @"Catch-up", @"overview": @"A short personal catch-up about weekend plans."}];
+                NSArray *plan = BoloOrganiseMeetings(cfg, items, @[@"Hiring"], &eo);
+                BOOL ok = plan && [[plan valueForKey:@"dir"] containsObject:@"/x1"] && ![[plan valueForKey:@"dir"] containsObject:@"/x3"];
+                printf("%s  organise into folders%s %s\n", ok ? "PASS" : "FAIL", eo ? [@" error: " stringByAppendingString:eo].UTF8String : "",
+                       plan.description.UTF8String);
+                if (!ok) failures++;
+            }
             NSString *e2 = nil;
             NSDictionary *ans = BoloAskMeetings(cfg, @"What was the enterprise pricing?", meets, &e2);
             printf("%s  ask across meetings%s\n%s\n%s\n", ans ? "PASS" : "FAIL", e2 ? [@" error: " stringByAppendingString:e2].UTF8String : "",
@@ -926,6 +1037,192 @@ int main(int argc, const char *argv[]) {
             printf("%s  claude summary in %.1fs%s\n%s\n", summary ? "PASS" : "FAIL", -[t0 timeIntervalSinceNow],
                    err ? [@" error: " stringByAppendingString:err].UTF8String : "", (summary ?: @"").UTF8String);
             if (!summary) failures++;
+        }
+        NSUInteger ri = [args indexOfObject:@"--relabel"];
+        if (ri != NSNotFound && ri + 1 < args.count) {
+            // Tells the other side's voices apart again in a saved meeting, then rewrites its transcript.
+            NSString *dir = args[ri + 1], *e = nil;
+            NSArray *merged = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"segments.json"]] options:0 error:nil];
+            double off = [BoloMeetingInfo(dir)[@"othersOffsetMs"] doubleValue];
+            NSArray *turns = BoloVoiceTurns([dir stringByAppendingPathComponent:@"others.wav"], &e);
+            if (!turns) { printf("FAIL  %s\n", e.UTF8String); return 1; }
+            NSMutableArray *me = [NSMutableArray array], *others = [NSMutableArray array];
+            for (NSDictionary *sg in merged) {
+                if ([sg[@"speaker"] isEqualToString:@"Me"]) [me addObject:sg];
+                else [others addObject:@{@"start": @([sg[@"start"] doubleValue] - off), @"end": @([sg[@"end"] doubleValue] - off), @"text": sg[@"text"]}];
+            }
+            others = [BoloAssignVoices(others, turns) mutableCopy];
+            // Me was already cleaned of echo, so merging with no Me lines to check and adding them back keeps it as it was.
+            NSMutableArray *all = [BoloMergeSegments(@[], others, off) mutableCopy];
+            for (NSDictionary *m in me) [all addObject:m];
+            [all sortUsingComparator:^NSComparisonResult(NSDictionary *x, NSDictionary *y) { return [x[@"start"] compare:y[@"start"]]; }];
+            [[NSJSONSerialization dataWithJSONObject:all options:0 error:nil] writeToFile:[dir stringByAppendingPathComponent:@"segments.json"] atomically:YES];
+            NSString *path = [dir stringByAppendingPathComponent:@"transcript.md"];
+            NSString *old = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+            NSString *fresh = BoloTranscriptMarkdown(@"x", [NSDate date], [NSDate date], all);
+            NSRange oh = [old rangeOfString:@"## Transcript\n\n"], fh = [fresh rangeOfString:@"## Transcript\n\n"];
+            NSString *md = [[old substringToIndex:NSMaxRange(oh)] stringByAppendingString:[fresh substringFromIndex:NSMaxRange(fh)]];
+            [md writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            NSCountedSet *v = [NSCountedSet set];
+            for (NSDictionary *sg in all) if ([sg[@"voice"] integerValue]) [v addObject:sg[@"voice"]];
+            for (NSNumber *k in [v.allObjects sortedArrayUsingSelector:@selector(compare:)]) printf("Others %ld: %lu lines\n", (long)k.integerValue, (unsigned long)[v countForObject:k]);
+            return 0;
+        }
+        NSUInteger rmi = [args indexOfObject:@"--room"];
+        if (rmi != NSNotFound && rmi + 1 < args.count) {
+            // Rehearses room mode on a saved call: both sides of 10 minutes from the second half mixed onto one
+            // track, as one microphone would hear them, then split and checked against which side really spoke.
+            NSString *dir = args[rmi + 1], *e = nil, *tmp = NSTemporaryDirectory();
+            NSString *helper = [[[args[0] stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"bolo-voiceprint"] stringByStandardizingPath];
+            NSArray *segs = [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"segments.json"]] options:0 error:nil];
+            double off = [BoloMeetingInfo(dir)[@"othersOffsetMs"] doubleValue], end = [[segs.lastObject objectForKey:@"end"] doubleValue], t0 = floor(end / 2), len = 600000;
+            NSData *me = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"me.wav"]], *ot = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"others.wav"]];
+            const int16_t *a = (const int16_t *)((const char *)me.bytes + 44), *b = (const int16_t *)((const char *)ot.bytes + 44);
+            NSUInteger na = (me.length - 44) / 2, nb = (ot.length - 44) / 2, n = (NSUInteger)(len * 16);
+            float *mix = calloc(n, sizeof(float));
+            for (NSUInteger i = 0; i < n; i++) {
+                long ia = (long)(t0 * 16) + (long)i, ib = ia - (long)(off * 16);
+                mix[i] = ((ia < (long)na ? a[ia] : 0) + (ib >= 0 && ib < (long)nb ? b[ib] : 0)) / 32768.0f;
+            }
+            NSString *room = [tmp stringByAppendingPathComponent:@"bolo-room-test.wav"], *ref = [tmp stringByAppendingPathComponent:@"bolo-room-ref.wav"];
+            BoloWriteWav(room, mix, n, 16000);
+            free(mix);
+            double refSecs = BoloBuildVoiceReference([dir stringByDeletingLastPathComponent], BoloVoiceClipsDir(), ref, 60);
+            NSDate *t = [NSDate date];
+            NSArray *turns = BoloVoiceTurns(room, &e);
+            NSDictionary *prints = turns ? BoloVoiceprints(helper, room, BoloVoiceGroups(turns, 60000), &e) : nil;
+            NSArray *mine = BoloVoiceprints(helper, ref, nil, &e)[@"all"];
+            double score = 0;
+            NSString *pick = prints && mine ? BoloPickMyVoice(prints, mine, &score) : nil;
+            printf("   reference %.0f s, split and matched 10 min in %.1f s, %lu voices, best match %.2f%s\n", refSecs, -t.timeIntervalSinceNow,
+                   (unsigned long)prints.count, score, e ? [@"  " stringByAppendingString:e].UTF8String : "");
+            // How much of the voice picked as you was really the Me side talking.
+            double mineMs = 0, trueMs = 0;
+            for (NSDictionary *tr in turns) {
+                if (![[NSString stringWithFormat:@"v%@", tr[@"voice"]] isEqualToString:pick]) continue;
+                double x = [tr[@"start"] doubleValue], y = [tr[@"end"] doubleValue];
+                mineMs += y - x;
+                for (NSDictionary *sg in segs) if ([sg[@"speaker"] isEqualToString:@"Me"])
+                    trueMs += MAX(0, MIN(y, [sg[@"end"] doubleValue] - t0) - MAX(x, [sg[@"start"] doubleValue] - t0));
+            }
+            printf("   voice picked as you: %s, %.0f s, %.0f%% of it really you\n", pick.UTF8String ?: "none", mineMs / 1000, mineMs > 0 ? 100 * trueMs / mineMs : 0);
+            CheckTrue(@"room rehearsal finds you", pick != nil && mineMs > 0 && trueMs / mineMs > 0.7);
+        }
+        if ([args containsObject:@"--voices"]) {
+            printf("-- Three made-up voices on the other side, split and labelled\n");
+            NSArray *parts = @[@[@"Daniel", @"Thanks for joining. I want to agree the launch date for the savings app today."],
+                               @[@"Samantha", @"Marketing needs two weeks of lead time, so Friday the twentieth works for us."],
+                               @[@"Daniel", @"Good. Then pricing has to be settled by the board meeting next Thursday."],
+                               @[@"Karen", @"Support would like the onboarding guide before anything ships to customers."],
+                               @[@"Samantha", @"I can draft that guide with the support team this week."],
+                               @[@"Daniel", @"Great, I will send the recap with owners and dates after this call."]];
+            NSMutableData *all = [NSMutableData dataWithLength:16000 / 2 * sizeof(float)];
+            for (NSUInteger k = 0; k < parts.count; k++) {
+                [all appendData:ReadWavFloats(Say(parts[k][0], parts[k][1], [NSString stringWithFormat:@"bolo-voice-%lu.wav", (unsigned long)k]))];
+                [all appendData:[NSMutableData dataWithLength:16000 * 0.8 * sizeof(float)]];
+            }
+            NSString *wav = [NSTemporaryDirectory() stringByAppendingPathComponent:@"bolo-voices.wav"];
+            BoloWriteWav(wav, all.bytes, all.length / sizeof(float), 16000);
+            BoloConfig *lc = [BoloConfig new];
+            lc.language = @"english";
+            BoloWhisperServer *server = [[BoloWhisperServer alloc] initWithConfig:lc];
+            [server startIfNeeded];
+            NSString *e = nil, *ve = nil;
+            NSArray *segs = BoloTranscribeMeetingAudio(lc, server, wav, @"english", &e);
+            [server stop];
+            double t = NSProcessInfo.processInfo.systemUptime;
+            NSArray *turns = BoloVoiceTurns(wav, &ve);
+            double splitSec = NSProcessInfo.processInfo.systemUptime - t;
+            NSArray *v = BoloAssignVoices(segs ?: @[], turns);
+            NSString *md = BoloTranscriptMarkdown(@"Voices", [NSDate date], [NSDate date], BoloMergeSegments(@[], v, 0));
+            printf("%s\n     split %.0f s of audio in %.1f s%s\n", md.UTF8String, all.length / sizeof(float) / 16000.0, splitSec,
+                   ve ? [@" error: " stringByAppendingString:ve].UTF8String : "");
+            // Daniel = Others 1, Samantha = Others 2, Karen = Others 3, by first speaking.
+            NSArray *want = @[@1, @2, @1, @3, @2, @1];
+            NSUInteger right = 0;
+            for (NSDictionary *sg in v) {
+                NSString *txt = sg[@"text"];
+                // Whisper may split or reword a sentence slightly, so match a line to the part sharing most of its words.
+                NSSet *(^words)(NSString *) = ^(NSString *x) {
+                    NSMutableSet *w = [NSMutableSet setWithArray:[[x lowercaseString] componentsSeparatedByCharactersInSet:[[NSCharacterSet letterCharacterSet] invertedSet]]];
+                    [w removeObject:@""];
+                    return w;
+                };
+                NSUInteger bestK = 0, bestN = 0;
+                for (NSUInteger k = 0; k < parts.count; k++) {
+                    NSMutableSet *c = [words(txt) mutableCopy]; [c intersectSet:words(parts[k][1])];
+                    if (c.count > bestN) { bestN = c.count; bestK = k; }
+                }
+                if (bestN && [sg[@"voice"] isEqual:want[bestK]]) right++;
+            }
+            BOOL ok = v.count && right == v.count;
+            printf("%s  every line has the right voice (%lu of %lu)\n", ok ? "PASS" : "FAIL", (unsigned long)right, (unsigned long)v.count);
+            if (!ok) failures++;
+        }
+        if ([args containsObject:@"--chunk"]) {
+            printf("-- Meeting heard in pieces while it records, against the whole file at the end\n");
+            NSArray *lines = @[@"Hi everyone, thanks for joining. Today we are going through the launch plan for the new savings app.",
+                               @"The beta goes out to five hundred users on Friday, and Priya is writing the release notes.",
+                               @"Pricing is still open. We need a decision before the board meeting next Thursday.",
+                               @"Marketing wants two weeks of lead time for the email campaign, so the date matters.",
+                               @"Support has asked for a short guide on the new onboarding flow before anything ships.",
+                               @"Let's also check the crash numbers from last week. They were higher on older phones.",
+                               @"Okay, I think that covers it. I will send a recap with the owners and dates after this call."];
+            NSMutableData *all = [NSMutableData dataWithLength:16000 * 1 * sizeof(float)];
+            for (NSUInteger k = 0; k < lines.count; k++) {
+                [all appendData:ReadWavFloats(Say(@"Rishi", lines[k], [NSString stringWithFormat:@"bolo-chunk-%lu.wav", (unsigned long)k]))];
+                [all appendData:[NSMutableData dataWithLength:(NSUInteger)(16000 * (k == 3 ? 70 : 1.5)) * sizeof(float)]];   // one long silence mid-call
+            }
+            NSUInteger n = all.length / sizeof(float);
+            const float *f = all.bytes;
+            BoloConfig *lc = [BoloConfig new];
+            lc.language = @"english";
+            BoloWhisperServer *server = [[BoloWhisperServer alloc] initWithConfig:lc];
+            [server startIfNeeded];
+            NSString *growing = [NSTemporaryDirectory() stringByAppendingPathComponent:@"bolo-chunk-growing.wav"];
+            [[NSMutableData dataWithLength:44] writeToFile:growing atomically:NO];
+            NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:growing];
+            [fh seekToEndOfFile];
+            BoloMeetingChunker *ch = [[BoloMeetingChunker alloc] initWithConfig:lc server:server wavPath:growing language:@"english"];
+            double during = 0;
+            for (NSUInteger i = 0; i < n; i += 16000 * 10) {   // 10 s of "call" at a time
+                NSUInteger m = MIN(16000 * 10, n - i);
+                NSMutableData *pcm = [NSMutableData dataWithLength:m * 2];
+                int16_t *p = pcm.mutableBytes;
+                for (NSUInteger j = 0; j < m; j++) p[j] = (int16_t)(fmaxf(-1, fminf(1, f[i + j])) * 32767);
+                [fh writeData:pcm];
+                double t = NSProcessInfo.processInfo.systemUptime;
+                [ch catchUp];
+                during += NSProcessInfo.processInfo.systemUptime - t;
+            }
+            [fh closeFile];
+            double t1 = NSProcessInfo.processInfo.systemUptime;
+            NSArray *chunked = [ch finish];
+            double tailWait = NSProcessInfo.processInfo.systemUptime - t1;
+            NSString *whole = [NSTemporaryDirectory() stringByAppendingPathComponent:@"bolo-chunk-whole.wav"];
+            BoloWriteWav(whole, f, n, 16000);
+            double t2 = NSProcessInfo.processInfo.systemUptime;
+            NSString *err = nil;
+            NSArray *once = BoloTranscribeMeetingAudio(lc, server, whole, @"english", &err);
+            double onceWait = NSProcessInfo.processInfo.systemUptime - t2;
+            [server stop];
+            NSString *(^join)(NSArray *) = ^(NSArray *segs) { return [[segs valueForKey:@"text"] componentsJoinedByString:@" "]; };
+            NSSet *(^words)(NSString *) = ^(NSString *t) {
+                NSMutableSet *w = [NSMutableSet set];
+                for (NSString *x in [[t lowercaseString] componentsSeparatedByCharactersInSet:[[NSCharacterSet letterCharacterSet] invertedSet]]) if (x.length > 2) [w addObject:x];
+                return w;
+            };
+            NSMutableSet *common = [words(join(chunked)) mutableCopy]; [common intersectSet:words(join(once))];
+            double overlap = (double)common.count / MAX(1, words(join(once)).count);
+            BOOL ordered = YES; double last = -1;
+            for (NSDictionary *sg in chunked) { if ([sg[@"start"] doubleValue] < last) ordered = NO; last = [sg[@"start"] doubleValue]; }
+            double lastStart = [[chunked.lastObject objectForKey:@"start"] doubleValue], lastOnce = [[once.lastObject objectForKey:@"start"] doubleValue];
+            printf("     audio %.0f s; heard during the call %.1f s; wait after stop: chunked %.1f s vs whole file %.1f s\n", n / 16000.0, during, tailWait, onceWait);
+            printf("     chunked: %s\n     whole:   %s\n", join(chunked).UTF8String, join(once).UTF8String);
+            BOOL ok = chunked.count && overlap > 0.9 && ordered && fabs(lastStart - lastOnce) < 3000 && tailWait < onceWait;
+            printf("%s  chunked matches whole file (%.0f%% of words, times in order, last line at %.1f s vs %.1f s)\n", ok ? "PASS" : "FAIL",
+                   overlap * 100, lastStart / 1000, lastOnce / 1000);
+            if (!ok) failures++;
         }
         if ([args containsObject:@"--live"]) {
             printf("-- Live transcription, fed at real speaking speed\n");

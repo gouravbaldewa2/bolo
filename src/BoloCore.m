@@ -35,6 +35,11 @@
         _meetingCardTimeoutSec = 45;
         _meetingEndGraceSec = 20;
         _meetingMaxHours = 2;
+        _meetingEndAction = @"ask";
+        _autoStartNotes = NO;
+        _openNotesWhenReady = NO;
+        _meetingShortcut = @"";
+        _hideFromScreenShare = NO;
         _neverAskApps = @[];
         _summarizeWithClaude = YES;
         _claudePath = @"~/.local/bin/claude";
@@ -82,7 +87,7 @@ static NSArray<NSString *> *ConfigKeys(void) {
     return @[@"hotkey", @"holdThresholdMs", @"minDictationMs", @"maxDictationSec", @"language",
              @"meetingLanguage", @"whisperCli", @"model", @"threads", @"dictionary", @"replacements",
              @"sounds", @"meetingDetection", @"meetingAskAfterSec", @"meetingCardTimeoutSec",
-             @"meetingEndGraceSec", @"meetingMaxHours", @"neverAskApps", @"summarizeWithClaude",
+             @"meetingEndGraceSec", @"meetingMaxHours", @"meetingEndAction", @"autoStartNotes", @"openNotesWhenReady", @"meetingShortcut", @"hideFromScreenShare", @"neverAskApps", @"summarizeWithClaude",
              @"claudePath", @"claudeModel", @"aiEngine", @"codexPath", @"ollamaURL", @"ollamaModel", @"notesFolder", @"transforms", @"transformModel", @"showFloatingBar", @"learnEdits", @"barEdge", @"barPosition", @"liveTranscription", @"whisperServer", @"liveIdleMinutes", @"coachModel", @"autoCoach", @"gymPath", @"gymRecommended", @"gymUnlocked", @"gymUnlockChoice", @"gymUnlockSince", @"dailyGoalXP", @"gymReminder", @"gymReminderTime", @"contextOnlyWords", @"screenContext", @"userName", @"userRole", @"userGoals", @"onboarded", @"analytics", @"analyticsId"];
 }
 
@@ -394,6 +399,10 @@ int BoloRun(NSString *launchPath, NSArray<NSString *> *args, NSString *stdinText
     NSString *extra = [NSString stringWithFormat:@"/opt/homebrew/bin:/usr/local/bin:%@/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
                        NSHomeDirectory()];
     env[@"PATH"] = env[@"PATH"] ? [NSString stringWithFormat:@"%@:%@", extra, env[@"PATH"]] : extra;
+    // The voiceprint helper is built without a fixed library path, because the speech library lives in
+    // each user's own Application Support folder.
+    if ([launchPath.lastPathComponent isEqualToString:@"bolo-voiceprint"])
+        env[@"DYLD_FALLBACK_LIBRARY_PATH"] = [[BoloConfig supportDir] stringByAppendingPathComponent:@"speakers/sherpa-onnx-v2.0.4-osx-arm64-shared/lib"];
     task.environment = env;
     NSPipe *outPipe = [NSPipe pipe], *errPipe = [NSPipe pipe], *inPipe = [NSPipe pipe];
     task.standardOutput = outPipe;
@@ -669,7 +678,7 @@ NSArray<NSDictionary *> *BoloMergeSegments(NSArray<NSDictionary *> *me, NSArray<
     for (NSDictionary *s in others) {
         [shifted addObject:@{@"start": @([s[@"start"] doubleValue] + othersOffsetMs),
                              @"end": @([s[@"end"] doubleValue] + othersOffsetMs),
-                             @"text": s[@"text"], @"speaker": @"Others"}];
+                             @"text": s[@"text"], @"speaker": @"Others", @"voice": s[@"voice"] ?: @0}];
     }
     NSMutableArray *all = [shifted mutableCopy];
     for (NSDictionary *m in me) {
@@ -709,11 +718,13 @@ NSString *BoloTranscriptMarkdown(NSString *title, NSDate *start, NSDate *end, NS
     };
     for (NSDictionary *s in merged) {
         double st = [s[@"start"] doubleValue];
-        if (para && [s[@"speaker"] isEqualToString:speaker] && st - lastEnd < 2500) {
+        NSInteger voice = [s[@"voice"] integerValue];
+        NSString *label = voice > 0 ? [NSString stringWithFormat:@"%@ %ld", s[@"speaker"], (long)voice] : s[@"speaker"];
+        if (para && [label isEqualToString:speaker] && st - lastEnd < 2500) {
             [para appendFormat:@" %@", s[@"text"]];
         } else {
             flush();
-            speaker = s[@"speaker"]; para = [s[@"text"] mutableCopy]; paraStart = st;
+            speaker = label; para = [s[@"text"] mutableCopy]; paraStart = st;
         }
         lastEnd = [s[@"end"] doubleValue];
     }
@@ -726,7 +737,7 @@ static NSString *AskClaude(BoloConfig *cfg, NSString *model, NSString *prompt, N
 NSString *BoloSummarizeWithClaude(BoloConfig *cfg, NSString *transcriptMarkdown, NSString **errorOut) {
     NSString *prompt =
         @"Below is a meeting transcript (it arrives on standard input). 'Me' is the person who recorded it; "
-        @"'Others' is everyone else on the call. Parts may be in Hindi, English or Hinglish. "
+        @"'Others' is everyone else on the call ('Others 1', 'Others 2' and so on when Bolo told their voices apart). Parts may be in Hindi, English or Hinglish. "
         @"Write meeting notes in English as Markdown with these sections: Summary (3 to 6 sentences), "
         @"Key points by topic, Decisions, Action items (owner if stated, otherwise 'unassigned'), Open questions. "
         @"Use only what the transcript says. Do not invent names, numbers or dates. If a section has nothing, write 'None'. "
@@ -1310,6 +1321,7 @@ double BoloTimestampSeconds(NSString *stamp) {
 }
 
 static NSString *Str(id v) { return [v isKindOfClass:[NSString class]] ? [v stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] : @""; }
+static NSString *FolderName(id v);
 
 static NSString *Stamp(id v) {
     double s = BoloTimestampSeconds(Str(v));
@@ -1351,12 +1363,17 @@ NSDictionary *BoloParseSummaryJSON(NSString *reply) {
         if (![a isKindOfClass:[NSDictionary class]] || !Str(a[@"text"]).length) continue;
         NSString *kind = [Str(a[@"kind"]).lowercaseString isEqualToString:@"inferred"] ? @"inferred" : @"todo";
         NSString *owner = Str(a[@"owner"]);
+        // A due date only counts as a real calendar date; anything else stays as the words that were said.
+        NSString *dueDate = Str(a[@"due_date"]);
+        NSDateFormatter *iso = [NSDateFormatter new]; iso.dateFormat = @"yyyy-MM-dd"; iso.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        if (![iso dateFromString:dueDate]) dueDate = @"";
         [actions addObject:[@{@"text": Str(a[@"text"]), @"owner": owner.length ? owner : @"Unassigned", @"kind": kind,
-                              @"at": Stamp(a[@"at"]), @"done": @([a[@"done"] boolValue])} mutableCopy]];
+                              @"at": Stamp(a[@"at"]), @"done": @([a[@"done"] boolValue]),
+                              @"due": Str(a[@"due"]), @"due_date": dueDate, @"topic": Str(a[@"topic"])} mutableCopy]];
     }
     if (!sections.count && !Str(json[@"overview"]).length) return nil;
     return BoloHumanize(@{@"title": Str(json[@"title"]), @"overview": Str(json[@"overview"]), @"sections": sections,
-             @"decisions": decisions, @"action_items": actions});
+             @"decisions": decisions, @"action_items": actions, @"folder_suggestion": FolderName(json[@"folder"])});
 }
 
 static void AppendBullets(NSMutableString *md, NSArray *bullets, int depth) {
@@ -1405,10 +1422,355 @@ NSUInteger BoloReadMinutes(NSString *text) {
 }
 
 // The transcript as people read it: no bold marks, and "Others" named if you've named them.
-NSString *BoloReadableTranscript(NSString *transcript, NSString *othersName) {
+NSString *BoloReadableTranscript(NSString *transcript, NSDictionary<NSString *, NSString *> *names) {
     NSString *t = [transcript ?: @"" stringByReplacingOccurrencesOfString:@"**" withString:@""];
-    if (othersName.length) t = RegexReplace(t, @"(?m)^(\\[\\d\\d:\\d\\d:\\d\\d\\] )Others:", [NSString stringWithFormat:@"$1%@:", [NSRegularExpression escapedTemplateForString:othersName]]);
+    for (NSString *label in names) {
+        NSString *name = names[label];
+        if (![name isKindOfClass:[NSString class]] || !name.length) continue;
+        t = RegexReplace(t, [NSString stringWithFormat:@"(?m)^(\\[\\d\\d:\\d\\d:\\d\\d\\] )%@:", [NSRegularExpression escapedPatternForString:label]],
+                         [NSString stringWithFormat:@"$1%@:", [NSRegularExpression escapedTemplateForString:name]]);
+    }
     return t;
+}
+
+NSString *BoloApplySpeakerNames(NSString *text, NSDictionary<NSString *, NSString *> *names) {
+    NSString *t = text ?: @"";
+    for (NSString *label in names) {
+        if (![label hasPrefix:@"Others"] || ![names[label] length]) continue;
+        // "Others 1" must not catch "Others 13".
+        t = RegexReplace(t, [NSString stringWithFormat:@"\\b%@\\b(?! ?\\d)", [NSRegularExpression escapedPatternForString:label]],
+                         [NSRegularExpression escapedTemplateForString:names[label]]);
+    }
+    return t;
+}
+
+BOOL BoloNotesOutOfStep(NSString *notesText, NSString *transcript) {
+    if (!notesText.length || !transcript.length) return NO;
+    NSRegularExpression *inNotes = [NSRegularExpression regularExpressionWithPattern:@"\\bOthers \\d+\\b" options:0 error:nil];
+    NSRegularExpression *inTranscript = [NSRegularExpression regularExpressionWithPattern:@"(?m)^(?:\\*\\*)?\\[\\d\\d:\\d\\d:\\d\\d\\] (Others \\d+):" options:0 error:nil];
+    NSMutableSet *spoken = [NSMutableSet set];
+    for (NSTextCheckingResult *r in [inTranscript matchesInString:transcript options:0 range:NSMakeRange(0, transcript.length)])
+        [spoken addObject:[transcript substringWithRange:[r rangeAtIndex:1]]];
+    for (NSTextCheckingResult *r in [inNotes matchesInString:notesText options:0 range:NSMakeRange(0, notesText.length)])
+        if (![spoken containsObject:[notesText substringWithRange:r.range]]) return YES;
+    return NO;
+}
+
+NSArray<NSDictionary *> *BoloActionGroups(NSArray<NSDictionary *> *items, NSString *mode, NSDate *today, NSArray<NSString *> *topics,
+                                          NSDictionary<NSString *, NSString *> *names, BOOL justMine) {
+    NSMutableArray<NSString *> *order = [NSMutableArray array];
+    NSMutableDictionary<NSString *, NSMutableArray *> *byKey = [NSMutableDictionary dictionary];
+    NSMutableDictionary *subs = [NSMutableDictionary dictionary];
+    NSCalendar *cal = NSCalendar.currentCalendar;
+    NSDate *day0 = [cal startOfDayForDate:today];
+    NSDateFormatter *iso = [NSDateFormatter new]; iso.dateFormat = @"yyyy-MM-dd"; iso.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    for (NSUInteger i = 0; i < items.count; i++) {
+        NSDictionary *a = items[i];
+        NSString *owner = a[@"owner"] ?: @"Unassigned";
+        BOOL mine = [owner isEqualToString:@"Me"];
+        if (justMine && !mine) continue;
+        NSString *key;
+        if ([mode isEqualToString:@"when"]) {
+            NSDate *d = [a[@"due_date"] length] ? [iso dateFromString:a[@"due_date"]] : nil;
+            NSInteger days = d ? [cal components:NSCalendarUnitDay fromDate:day0 toDate:[cal startOfDayForDate:d] options:0].day : NSIntegerMax;
+            key = !d ? @"No date said" : days < 0 ? ([a[@"done"] boolValue] ? @"Earlier" : @"Overdue") : days == 0 ? @"Today"
+                : days <= 7 ? @"Next 7 days" : @"Later";
+        } else if ([mode isEqualToString:@"topic"]) {
+            key = [topics containsObject:a[@"topic"] ?: @""] ? a[@"topic"] : @"Other";
+        } else if ([mode isEqualToString:@"type"]) {
+            key = [a[@"kind"] isEqualToString:@"inferred"] ? @"Inferred" : @"To do";
+            subs[key] = [key isEqualToString:@"To do"] ? @"Someone explicitly took these on, or was asked to."
+                                                       : @"Follow-ups the conversation implies, but nobody claimed yet.";
+        } else {
+            key = mine ? @"Mine" : [owner isEqualToString:@"Unassigned"] ? @"Nobody yet" : BoloApplySpeakerNames(owner, names);
+        }
+        if (!byKey[key]) { byKey[key] = [NSMutableArray array]; [order addObject:key]; }
+        [byKey[key] addObject:@(i)];
+    }
+    // Groups in a fixed, useful order; within a mode's own buckets, as listed here, then everything else as it came.
+    NSArray *fixed = [mode isEqualToString:@"when"] ? @[@"Overdue", @"Today", @"Next 7 days", @"Later", @"No date said", @"Earlier"]
+                   : [mode isEqualToString:@"topic"] ? [(topics ?: @[]) arrayByAddingObject:@"Other"]
+                   : [mode isEqualToString:@"type"] ? @[@"To do", @"Inferred"] : @[@"Mine"];
+    NSMutableArray *keys = [NSMutableArray array];
+    for (NSString *k in fixed) if (byKey[k]) [keys addObject:k];
+    for (NSString *k in order) if (![keys containsObject:k] && ![k isEqualToString:@"Nobody yet"]) [keys addObject:k];
+    if (byKey[@"Nobody yet"] && ![keys containsObject:@"Nobody yet"]) [keys addObject:@"Nobody yet"];
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSString *k in keys) [out addObject:@{@"title": k, @"sub": subs[k] ?: @"", @"items": byKey[k]}];
+    return out;
+}
+
+NSDictionary<NSString *, NSString *> *BoloSpeakerNames(NSDictionary *info) {
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    if ([info[@"othersName"] isKindOfClass:[NSString class]] && [info[@"othersName"] length]) out[@"Others"] = info[@"othersName"];
+    if ([info[@"voiceNames"] isKindOfClass:[NSDictionary class]])
+        for (NSString *k in info[@"voiceNames"]) if ([info[@"voiceNames"][k] isKindOfClass:[NSString class]] && [info[@"voiceNames"][k] length]) out[k] = info[@"voiceNames"][k];
+    return out;
+}
+
+#pragma mark - Telling voices apart
+
+static NSString *VoiceSplitDir(void) { return [[BoloConfig supportDir] stringByAppendingPathComponent:@"speakers"]; }
+static NSString *VoiceSplitBin(void) {
+    return [VoiceSplitDir() stringByAppendingPathComponent:@"sherpa-onnx-v2.0.4-osx-arm64-shared/bin/sherpa-onnx-offline-speaker-diarization"];
+}
+static NSString *VoiceSegModel(void) { return [VoiceSplitDir() stringByAppendingPathComponent:@"sherpa-onnx-pyannote-segmentation-3-0/model.onnx"]; }
+static NSString *VoiceEmbedModel(void) { return [VoiceSplitDir() stringByAppendingPathComponent:@"wespeaker_en_voxceleb_resnet34.onnx"]; }
+
+BOOL BoloVoiceSplitInstalled(void) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    return [fm isExecutableFileAtPath:VoiceSplitBin()] && [fm fileExistsAtPath:VoiceSegModel()] && [fm fileExistsAtPath:VoiceEmbedModel()];
+}
+
+NSArray<NSDictionary *> *BoloParseVoiceTurns(NSString *output) {
+    NSMutableArray *out = [NSMutableArray array];
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"(?m)^\\s*([\\d.]+)\\s+--\\s+([\\d.]+)\\s+speaker_(\\d+)\\s*$" options:0 error:nil];
+    for (NSTextCheckingResult *m in [re matchesInString:output ?: @"" options:0 range:NSMakeRange(0, output.length)]) {
+        [out addObject:@{@"start": @(lround([[output substringWithRange:[m rangeAtIndex:1]] doubleValue] * 1000)),
+                         @"end": @(lround([[output substringWithRange:[m rangeAtIndex:2]] doubleValue] * 1000)),
+                         @"voice": @([[output substringWithRange:[m rangeAtIndex:3]] integerValue])}];
+    }
+    return out;
+}
+
+NSArray<NSDictionary *> *BoloVoiceTurns(NSString *wavPath, NSString **errorOut) {
+    if (!BoloVoiceSplitInstalled()) { if (errorOut) *errorOut = @"the voice splitter isn't installed"; return nil; }
+    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:wavPath error:nil];
+    double seconds = attrs ? (attrs.fileSize - 44) / 32000.0 : 0;
+    // A coarse scan (half-window steps) on 4 cores: about 0.04 s of work per second of audio, with the same
+    // answers as the fine scan on test calls. Threshold 0.7: on a real 48-minute Zoom call, 0.4 cut about four
+    // people into 46 voices and 0.5 into 24; 0.7 gave four main voices plus a few scraps, which
+    // BoloTidyVoiceTurns folds away. Mac test voices split fine at 0.4, so real call audio is the guide here.
+    // Run in its own process so a crash there can't take Bolo down.
+    NSArray *args = @[@"--segmentation.num-threads=4", @"--embedding.num-threads=4", @"--segmentation.pyannote-window-shift-ratio=0.5",
+                      @"--clustering.cluster-threshold=0.7",
+                      [@"--segmentation.pyannote-model=" stringByAppendingString:VoiceSegModel()],
+                      [@"--embedding.model=" stringByAppendingString:VoiceEmbedModel()], wavPath];
+    NSString *out = nil, *err = nil;
+    int code = BoloRun(VoiceSplitBin(), args, nil, nil, 120 + seconds * 0.3, &out, &err);
+    if (code != 0) { if (errorOut) *errorOut = [NSString stringWithFormat:@"the voice splitter stopped (%d)", code]; return nil; }
+    return BoloTidyVoiceTurns(BoloParseVoiceTurns([NSString stringWithFormat:@"%@\n%@", out ?: @"", err ?: @""]));
+}
+
+NSArray<NSDictionary *> *BoloTidyVoiceTurns(NSArray<NSDictionary *> *turns) {
+    NSMutableDictionary *talk = [NSMutableDictionary dictionary];
+    double total = 0;
+    for (NSDictionary *t in turns) {
+        double d = [t[@"end"] doubleValue] - [t[@"start"] doubleValue];
+        talk[t[@"voice"]] = @([talk[t[@"voice"]] doubleValue] + d);
+        total += d;
+    }
+    // A voice heard for under 30 s and under 3% of the talk is almost always a scrap of someone else
+    // (a cough, a laugh, crosstalk), so its turns go to whoever spoke nearest in time.
+    NSMutableSet *small = [NSMutableSet set];
+    for (NSNumber *v in talk) if ([talk[v] doubleValue] < 30000 && [talk[v] doubleValue] < total * 0.03) [small addObject:v];
+    if (small.count == talk.count) return turns;
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSDictionary *t in turns) {
+        if (![small containsObject:t[@"voice"]]) { [out addObject:t]; continue; }
+        double mid = ([t[@"start"] doubleValue] + [t[@"end"] doubleValue]) / 2, best = 1e18;
+        NSNumber *to = nil;
+        for (NSDictionary *o in turns) {
+            if ([small containsObject:o[@"voice"]]) continue;
+            double gap = MAX(0, MAX([o[@"start"] doubleValue] - mid, mid - [o[@"end"] doubleValue]));
+            if (gap < best) { best = gap; to = o[@"voice"]; }
+        }
+        [out addObject:@{@"start": t[@"start"], @"end": t[@"end"], @"voice": to}];
+    }
+    return out;
+}
+
+// The splitter's voice for one line: the turn it overlaps most, or the nearest within 2 s.
+static NSNumber *RawVoiceFor(NSDictionary *s, NSArray<NSDictionary *> *turns) {
+    double a = [s[@"start"] doubleValue], b = [s[@"end"] doubleValue];
+    NSNumber *best = nil; double bestOverlap = 0, bestGap = 2000;
+    for (NSDictionary *t in turns) {
+        double ta = [t[@"start"] doubleValue], tb = [t[@"end"] doubleValue];
+        double overlap = MIN(b, tb) - MAX(a, ta);
+        if (overlap > bestOverlap) { bestOverlap = overlap; best = t[@"voice"]; }
+        else if (bestOverlap <= 0) {
+            // Sentence times inside a piece are estimates, so a line just outside a turn still counts.
+            double gap = overlap < 0 ? -overlap : 0;
+            if (gap < bestGap) { bestGap = gap; best = t[@"voice"]; }
+        }
+    }
+    return best;
+}
+
+NSArray<NSDictionary *> *BoloAssignVoices(NSArray<NSDictionary *> *segments, NSArray<NSDictionary *> *turns) {
+    if (!turns.count || !segments.count) return segments;
+    NSMutableArray *voices = [NSMutableArray array];   // splitter's voice ids, in order of first speaking
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSDictionary *s in segments) {
+        NSNumber *best = RawVoiceFor(s, turns);
+        NSMutableDictionary *m = [s mutableCopy];
+        if (best) {
+            if (![voices containsObject:best]) [voices addObject:best];
+            m[@"voice"] = @([voices indexOfObject:best] + 1);
+        }
+        [out addObject:m];
+    }
+    return voices.count >= 2 ? out : segments;
+}
+
+#pragma mark - Room mode
+
+NSString *BoloVoiceprintModel(void) { return VoiceEmbedModel(); }
+NSString *BoloVoiceClipsDir(void) { return [VoiceSplitDir() stringByAppendingPathComponent:@"my-voice"]; }
+
+NSDictionary<NSString *, NSArray<NSNumber *> *> *BoloParseVoiceprints(NSString *output) {
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    for (NSString *line in [output componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+        NSArray *parts = [[line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet] componentsSeparatedByString:@" "];
+        if (parts.count < 9) continue;   // a label and a real vector, not a log line
+        NSMutableArray *v = [NSMutableArray array];
+        BOOL ok = YES;
+        for (NSUInteger i = 1; i < parts.count; i++) {
+            NSScanner *sc = [NSScanner scannerWithString:parts[i]];
+            double d;
+            if (![sc scanDouble:&d] || !sc.atEnd) { ok = NO; break; }
+            [v addObject:@(d)];
+        }
+        if (ok) out[parts[0]] = v;
+    }
+    return out;
+}
+
+double BoloCosine(NSArray<NSNumber *> *a, NSArray<NSNumber *> *b) {
+    if (!a.count || a.count != b.count) return 0;
+    double dot = 0, na = 0, nb = 0;
+    for (NSUInteger i = 0; i < a.count; i++) { double x = a[i].doubleValue, y = b[i].doubleValue; dot += x * y; na += x * x; nb += y * y; }
+    return na > 0 && nb > 0 ? dot / sqrt(na * nb) : 0;
+}
+
+NSDictionary *BoloVoiceprints(NSString *helper, NSString *wavPath, NSDictionary<NSString *, NSArray<NSArray<NSNumber *> *> *> *groups, NSString **errorOut) {
+    if (![[NSFileManager defaultManager] isExecutableFileAtPath:helper]) { if (errorOut) *errorOut = @"the voiceprint helper isn't built"; return nil; }
+    NSMutableArray *args = [NSMutableArray arrayWithObjects:BoloVoiceprintModel(), wavPath, nil];
+    for (NSString *label in groups) {
+        NSMutableArray *r = [NSMutableArray array];
+        for (NSArray *se in groups[label]) [r addObject:[NSString stringWithFormat:@"%.0f-%.0f", [se[0] doubleValue], [se[1] doubleValue]]];
+        if (r.count) [args addObject:[NSString stringWithFormat:@"%@:%@", label, [r componentsJoinedByString:@","]]];
+    }
+    NSString *out = nil, *err = nil;
+    int code = BoloRun(helper, args, nil, nil, 180, &out, &err);
+    if (code != 0) { if (errorOut) *errorOut = [NSString stringWithFormat:@"the voiceprint helper stopped (%d)", code]; return nil; }
+    return BoloParseVoiceprints(out ?: @"");
+}
+
+NSDictionary *BoloVoiceGroups(NSArray<NSDictionary *> *turns, double capMs) {
+    NSMutableDictionary *byVoice = [NSMutableDictionary dictionary];
+    for (NSDictionary *t in turns) {
+        NSString *k = [NSString stringWithFormat:@"v%@", t[@"voice"]];
+        if (!byVoice[k]) byVoice[k] = [NSMutableArray array];
+        [byVoice[k] addObject:t];
+    }
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    for (NSString *k in byVoice) {
+        NSArray *sorted = [byVoice[k] sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            double da = [a[@"end"] doubleValue] - [a[@"start"] doubleValue], db = [b[@"end"] doubleValue] - [b[@"start"] doubleValue];
+            return da > db ? NSOrderedAscending : da < db ? NSOrderedDescending : NSOrderedSame;
+        }];
+        NSMutableArray *ranges = [NSMutableArray array];
+        double total = 0;
+        for (NSDictionary *t in sorted) {
+            if (total >= capMs) break;
+            [ranges addObject:@[t[@"start"], t[@"end"]]];
+            total += [t[@"end"] doubleValue] - [t[@"start"] doubleValue];
+        }
+        out[k] = ranges;
+    }
+    return out;
+}
+
+NSString *BoloPickMyVoice(NSDictionary<NSString *, NSArray<NSNumber *> *> *prints, NSArray<NSNumber *> *mine, double *scoreOut) {
+    // On a real call your own voice scored 0.80 to 0.93 against your reference and the other people 0.23 to 0.64,
+    // so 0.6 with a clear lead over the next voice keeps a stranger from being labelled as you.
+    NSString *best = nil; double top = -1, second = -1;
+    for (NSString *k in prints) {
+        double c = BoloCosine(prints[k], mine);
+        if (c > top) { second = top; top = c; best = k; } else if (c > second) second = c;
+    }
+    if (scoreOut) *scoreOut = top;
+    return best && top >= 0.6 && top - MAX(second, 0) >= 0.1 ? best : nil;
+}
+
+static NSData *ReadWavSlice(NSFileHandle *fh, unsigned long long fileSize, double startMs, double endMs) {
+    unsigned long long a = 44 + (unsigned long long)(MAX(0, startMs) * 32) / 2 * 2, b = 44 + (unsigned long long)(MAX(0, endMs) * 32) / 2 * 2;
+    if (b > fileSize) b = fileSize;
+    if (a >= b) return nil;
+    [fh seekToFileOffset:a];
+    return [fh readDataOfLength:(NSUInteger)(b - a)];
+}
+
+double BoloBuildVoiceReference(NSString *notesFolder, NSString *clipsDir, NSString *outPath, double maxSeconds) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableData *pcm = [NSMutableData data];
+    double cap = maxSeconds * 32000;
+    // Dictation clips first: they come through the same microphone a room recording does.
+    NSArray *clips = [[fm contentsOfDirectoryAtPath:clipsDir error:nil] sortedArrayUsingSelector:@selector(compare:)];
+    for (NSString *name in clips.reverseObjectEnumerator) {
+        if (pcm.length >= cap / 2 || ![name hasSuffix:@".wav"]) continue;   // leave half for calls, which have more varied speech
+        NSData *d = [NSData dataWithContentsOfFile:[clipsDir stringByAppendingPathComponent:name]];
+        if (d.length > 44) [pcm appendData:[d subdataWithRange:NSMakeRange(44, (d.length - 44) / 2 * 2)]];
+    }
+    // Then the Me side of recent calls taken on the Mac (not room recordings, where Me is only a guess).
+    NSArray *dirs = [[fm contentsOfDirectoryAtPath:notesFolder error:nil] sortedArrayUsingSelector:@selector(compare:)];
+    NSUInteger used = 0;
+    for (NSString *name in dirs.reverseObjectEnumerator) {
+        if (pcm.length >= cap || used >= 8) break;
+        NSString *dir = [notesFolder stringByAppendingPathComponent:name];
+        if ([BoloMeetingInfo(dir)[@"room"] boolValue]) continue;
+        NSData *js = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"segments.json"]];
+        NSArray *segs = js ? [NSJSONSerialization JSONObjectWithData:js options:0 error:nil] : nil;
+        NSString *wav = [dir stringByAppendingPathComponent:@"me.wav"];
+        NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:wav];
+        if (![segs isKindOfClass:[NSArray class]] || !fh) continue;
+        unsigned long long size = [[fm attributesOfItemAtPath:wav error:nil] fileSize];
+        used++;
+        double fromThis = 0;
+        for (NSDictionary *g in segs) {
+            if (![g isKindOfClass:[NSDictionary class]] || ![g[@"speaker"] isEqual:@"Me"]) continue;
+            double a = [g[@"start"] doubleValue], b = [g[@"end"] doubleValue];
+            if (b - a < 2000 || b - a > 20000) continue;   // long lines are more likely to run into someone else
+            NSData *slice = ReadWavSlice(fh, size, a, b);
+            if (slice) { [pcm appendData:slice]; fromThis += slice.length; }
+            if (pcm.length >= cap || fromThis >= cap / 3) break;   // a spread across calls, not one call's mic
+        }
+        [fh closeFile];
+    }
+    if (pcm.length < 32000 * 5) return 0;   // under 5 s isn't enough to know a voice
+    NSUInteger n = pcm.length / 2;
+    float *f = malloc(sizeof(float) * n);
+    const int16_t *s = pcm.bytes;
+    for (NSUInteger i = 0; i < n; i++) f[i] = s[i] / 32768.0f;
+    BOOL ok = BoloWriteWav(outPath, f, n, 16000);
+    free(f);
+    return ok ? n / 16000.0 : 0;
+}
+
+NSArray<NSDictionary *> *BoloRoomSegments(NSArray<NSDictionary *> *segments, NSArray<NSDictionary *> *turns, NSNumber *myVoice) {
+    NSMutableArray *others = [NSMutableArray array];   // the splitter's ids for other people, in order of first speaking
+    NSMutableArray *raw = [NSMutableArray array];
+    for (NSDictionary *s in segments) {
+        NSNumber *v = turns.count ? RawVoiceFor(s, turns) : nil;
+        [raw addObject:v ?: [NSNull null]];
+        if (v && ![v isEqual:myVoice] && ![others containsObject:v]) [others addObject:v];
+    }
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSUInteger i = 0; i < segments.count; i++) {
+        NSDictionary *s = segments[i];
+        id v = raw[i];
+        BOOL me = myVoice && [v isEqual:myVoice];
+        NSInteger n = !me && others.count >= 2 && v != [NSNull null] ? (NSInteger)[others indexOfObject:v] + 1 : 0;
+        NSMutableDictionary *m = [@{@"start": s[@"start"] ?: @0, @"end": s[@"end"] ?: @0, @"text": s[@"text"] ?: @"",
+                                    @"speaker": me ? @"Me" : @"Others"} mutableCopy];
+        if (!me) m[@"voice"] = @(n);
+        [out addObject:m];
+    }
+    [out sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [a[@"start"] compare:b[@"start"]];
+    }];
+    return out;
 }
 
 NSString *BoloActionChecklist(NSDictionary *summary) {
@@ -1423,7 +1785,7 @@ NSString *BoloActionChecklist(NSDictionary *summary) {
 
 // The whole meeting as one Markdown document: title, when, summary, your notes, and optionally the transcript.
 NSString *BoloMeetingMarkdown(NSString *title, NSString *when, NSDictionary *summary, NSString *summaryPlain,
-                              NSString *myNotes, NSString *transcript, NSString *othersName) {
+                              NSString *myNotes, NSString *transcript, NSDictionary<NSString *, NSString *> *names) {
     NSMutableString *md = [NSMutableString string];
     [md appendFormat:@"# %@\n\n", title.length ? title : @"Meeting notes"];
     if (when.length) [md appendFormat:@"_%@_\n\n", when];
@@ -1432,7 +1794,7 @@ NSString *BoloMeetingMarkdown(NSString *title, NSString *when, NSDictionary *sum
     body = RegexReplace(body, @"\\A# [^\\n]*\\n+", @"");
     if (body.length) [md appendString:body];
     if (myNotes.length) [md appendFormat:@"## My notes\n\n%@\n\n", myNotes];
-    if (transcript.length) [md appendFormat:@"## Transcript\n\n%@\n", BoloReadableTranscript(transcript, othersName)];
+    if (transcript.length) [md appendFormat:@"## Transcript\n\n%@\n", BoloReadableTranscript(transcript, names)];
     return [md stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 }
 
@@ -1472,30 +1834,132 @@ NSString *BoloSummaryMarkdown(NSDictionary *s) {
     return md;
 }
 
-NSDictionary *BoloSummarizeStructured(BoloConfig *cfg, NSString *transcript, NSString **errorOut) {
-    // Like Granola: longer meetings get room for more topics, within a cap.
+NSDictionary *BoloSummaryShape(NSString *transcript) {
     NSUInteger len = transcript.length;
-    NSUInteger maxSections = len < 8000 ? 4 : len < 20000 ? 5 : MIN(8, len / 10000 + 1);
+    double secs = 0;
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"\\[(\\d{1,2}):(\\d{2}):(\\d{2})\\]" options:0 error:nil];
+    NSTextCheckingResult *last = [re matchesInString:transcript ?: @"" options:0 range:NSMakeRange(0, len)].lastObject;
+    if (last) {
+        NSString *(^g)(NSUInteger) = ^(NSUInteger i) { return [transcript substringWithRange:[last rangeAtIndex:i]]; };
+        secs = g(1).doubleValue * 3600 + g(2).doubleValue * 60 + g(3).doubleValue;
+    }
+    // No timestamps: about 900 characters of transcript per minute of talk.
+    double minutes = secs > 0 ? secs / 60 : len / 900.0;
+    // Longer transcripts also get room for more topics, within a cap.
+    NSUInteger byLength = len < 8000 ? 4 : len < 20000 ? 5 : MIN(8, len / 10000 + 1);
+    if (minutes < 15)
+        return @{@"tier": @"short", @"minutes": @(minutes), @"sectionsMin": @1, @"sectionsMax": @3, @"bulletsMin": @1, @"bulletsMax": @4,
+                 @"overview": @"1 to 2 sentences", @"detail": @"This was a short meeting, so keep it a quick recap. Use children only when a point would be unclear without them."};
+    if (minutes < 45)
+        return @{@"tier": @"medium", @"minutes": @(minutes), @"sectionsMin": @2, @"sectionsMax": @(MAX(4, byLength)), @"bulletsMin": @2, @"bulletsMax": @6,
+                 @"overview": @"2 to 4 sentences", @"detail": @"Use children only for useful detail."};
+    return @{@"tier": @"long", @"minutes": @(minutes), @"sectionsMin": @3, @"sectionsMax": @(MIN(8, MAX(6, byLength))), @"bulletsMin": @3, @"bulletsMax": @8,
+             @"overview": @"3 to 5 sentences", @"detail": @"This was a long meeting, so capture more of the detail. Use children for the owners, numbers, dates and follow-ups behind a point."};
+}
+
+// Folder names are short labels: trimmed, no slashes (they're not paths), at most 40 characters.
+static NSString *FolderName(id v) {
+    NSString *s = [Str(v) stringByReplacingOccurrencesOfString:@"/" withString:@" "];
+    s = [s stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@" \t\n\"'."]];
+    return s.length > 40 ? [s substringToIndex:40] : s;
+}
+
+NSArray<NSString *> *BoloMeetingFolders(NSString *notesFolder) {
+    NSMutableSet *set = [NSMutableSet set];
+    for (NSString *name in [[NSFileManager defaultManager] contentsOfDirectoryAtPath:notesFolder error:nil]) {
+        NSString *f = BoloMeetingInfo([notesFolder stringByAppendingPathComponent:name])[@"folder"];
+        if ([f isKindOfClass:[NSString class]] && f.length) [set addObject:f];
+    }
+    return [set.allObjects sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
+}
+
+static NSString *FolderListForPrompt(NSArray<NSString *> *folders) {
+    if (!folders.count) return @"(none yet)";
+    NSMutableArray *q = [NSMutableArray array];
+    for (NSString *f in folders) [q addObject:[NSString stringWithFormat:@"\"%@\"", f]];
+    return [q componentsJoinedByString:@", "];
+}
+
+NSDictionary *BoloSummarizeStructured(BoloConfig *cfg, NSString *transcript, NSArray<NSString *> *folders, NSString **errorOut) {
+    NSDictionary *shape = BoloSummaryShape(transcript);
     NSString *prompt = [NSString stringWithFormat:
         @"The meeting transcript arrives on standard input. Each paragraph starts with [HH:MM:SS] and a speaker: 'Me' is the "
-        @"person who recorded it, 'Others' is everyone else. It may mix Hindi, English and Hinglish.\n"
+        @"person who recorded it, 'Others' is everyone else ('Others 1', 'Others 2' and so on are different people, told apart by voice; "
+        @"use those labels as owners when no name is said). It may mix Hindi, English and Hinglish.\n"
         @"Write meeting notes in English and reply with ONE JSON object only (no prose, no code fences):\n"
         @"{\"title\": \"short meeting title, max 8 words\",\n"
-        @" \"overview\": \"2 to 4 sentences on what the meeting was about and where it landed\",\n"
+        @" \"overview\": \"%@ on what the meeting was about and where it landed\",\n"
         @" \"sections\": [{\"heading\": \"topic\", \"bullets\": [{\"text\": \"key point\", \"at\": \"HH:MM:SS\", \"children\": [{\"text\": \"supporting detail\", \"at\": \"HH:MM:SS\"}]}]}],\n"
         @" \"decisions\": [{\"text\": \"decision made\", \"at\": \"HH:MM:SS\"}],\n"
-        @" \"action_items\": [{\"text\": \"task, starting with a verb\", \"owner\": \"Me, a name, or Unassigned\", \"kind\": \"todo or inferred\", \"at\": \"HH:MM:SS\"}]}\n"
-        @"Rules: 2 to %lu sections, grouped by topic in the order they came up. 2 to 6 bullets per section; use children only for useful detail. "
+        @" \"action_items\": [{\"text\": \"task, starting with a verb\", \"owner\": \"Me, a name, or Unassigned\", \"kind\": \"todo or inferred\", \"at\": \"HH:MM:SS\", "
+        @"\"due\": \"the deadline in the words used, e.g. by Thursday, or empty\", \"due_date\": \"YYYY-MM-DD, or empty\", "
+        @"\"topic\": \"the heading of the section this belongs to\"}],\n"
+        @" \"folder\": \"the client, project or team this meeting belongs to\"}\n"
+        @"Rules: %@ to %@ sections, grouped by topic in the order they came up. %@ to %@ bullets per section. %@ "
+        @"For action items: fill due only when a deadline or date was actually said, and due_date only when that date can be worked out "
+        @"from the meeting date at the top of the transcript; never guess one. topic must be one of your section headings, spelled the same. "
+        @"For \"folder\": the user's folders are %@. Use one of them, spelled exactly, if the meeting clearly belongs there. "
+        @"If none fits but the transcript clearly names one client, project or team, give a new name of 1 to 3 words. Otherwise use \"\". "
         @"\"at\" is the [HH:MM:SS] of the paragraph the point comes from, copied exactly. "
         @"\"todo\" means someone explicitly took on or was given the task; \"inferred\" means a follow-up the conversation implies but nobody claimed. "
         @"Use only what the transcript says; never invent names, numbers or dates. Keep bullets short and plain. Do not use em dashes. "
-        @"Use empty lists when there is nothing to report.%@", (unsigned long)maxSections, BoloHumanStyle()];
+        @"Use empty lists when there is nothing to report.%@", shape[@"overview"], shape[@"sectionsMin"], shape[@"sectionsMax"],
+        shape[@"bulletsMin"], shape[@"bulletsMax"], shape[@"detail"], FolderListForPrompt(folders ?: @[]), BoloHumanStyle()];
     NSString *err = nil;
     for (int attempt = 0; attempt < 2; attempt++) {
         NSString *reply = AskClaude(cfg, cfg.claudeModel, prompt, transcript, 600, &err);
         if (!reply) break;
         NSDictionary *parsed = BoloParseSummaryJSON(reply);
         if (parsed) return parsed;
+        err = @"Claude's reply wasn't in the expected format";
+    }
+    if (errorOut) *errorOut = err;
+    return nil;
+}
+
+#pragma mark - Organise into folders
+
+NSArray<NSDictionary *> *BoloParseFolderPlan(NSString *reply, NSArray<NSDictionary *> *meetings) {
+    NSRange open = [reply ?: @"" rangeOfString:@"{"], close = [reply ?: @"" rangeOfString:@"}" options:NSBackwardsSearch];
+    if (open.location == NSNotFound || close.location == NSNotFound || close.location < open.location) return nil;
+    id json = [NSJSONSerialization JSONObjectWithData:[[reply substringWithRange:NSMakeRange(open.location, close.location - open.location + 1)]
+                                                          dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    if (![json isKindOfClass:[NSDictionary class]] || ![json[@"assignments"] isKindOfClass:[NSArray class]]) return nil;
+    NSMutableArray *out = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+    for (id a in json[@"assignments"]) {
+        if (![a isKindOfClass:[NSDictionary class]]) continue;
+        NSInteger i = [a[@"meeting"] respondsToSelector:@selector(integerValue)] ? [a[@"meeting"] integerValue] : -1;
+        NSString *folder = BoloHumanizeText(FolderName(a[@"folder"]));
+        if (i < 1 || i > (NSInteger)meetings.count || !folder.length || [seen containsObject:@(i)]) continue;
+        [seen addObject:@(i)];
+        NSDictionary *m = meetings[(NSUInteger)i - 1];
+        [out addObject:@{@"dir": m[@"dir"] ?: @"", @"title": m[@"title"] ?: @"", @"folder": folder}];
+    }
+    return out;
+}
+
+NSArray<NSDictionary *> *BoloOrganiseMeetings(BoloConfig *cfg, NSArray<NSDictionary *> *meetings, NSArray<NSString *> *folders, NSString **errorOut) {
+    if (!meetings.count) { if (errorOut) *errorOut = @"Every meeting is already in a folder."; return nil; }
+    NSMutableString *list = [NSMutableString string];
+    NSDateFormatter *f = [NSDateFormatter new]; f.dateFormat = @"d MMM yyyy";
+    [meetings enumerateObjectsUsingBlock:^(NSDictionary *m, NSUInteger i, BOOL *stop) {
+        NSString *when = [m[@"date"] isKindOfClass:[NSDate class]] ? [f stringFromDate:m[@"date"]] : @"";
+        [list appendFormat:@"=== MEETING %lu (%@)\nTitle: %@\n%@\n\n", (unsigned long)i + 1, when, m[@"title"] ?: @"", Str(m[@"overview"])];
+    }];
+    NSString *prompt = [NSString stringWithFormat:
+        @"The user's meeting notes arrive on standard input, each starting with '=== MEETING n'. Sort them into folders by client, "
+        @"project or team. The user's existing folders are %@; reuse them, spelled exactly, wherever they fit. "
+        @"Make a new folder only when at least two meetings share a client, project or team that no existing folder covers, "
+        @"and name it in 1 to 3 words. Leave a meeting out when its notes don't make the folder clear: a wrong folder is worse than none. "
+        @"Reply with ONE JSON object only (no prose, no code fences): {\"assignments\": [{\"meeting\": n, \"folder\": \"name\"}]}. "
+        @"Use only what the notes say; never invent client or project names.", FolderListForPrompt(folders ?: @[])];
+    NSString *err = nil;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        NSString *reply = AskClaude(cfg, cfg.claudeModel, prompt, list, 300, &err);
+        if (!reply) break;
+        NSArray *plan = BoloParseFolderPlan(reply, meetings);
+        if (plan) return plan;
         err = @"Claude's reply wasn't in the expected format";
     }
     if (errorOut) *errorOut = err;
@@ -1998,32 +2462,23 @@ NSArray<NSArray<NSNumber *> *> *BoloMeetingPieces(const float *s, NSUInteger n, 
     return ranges;
 }
 
-NSArray<NSDictionary *> *BoloTranscribeMeetingAudio(BoloConfig *cfg, BoloWhisperServer *server, NSString *wavPath, NSString *language, NSString **errorOut) {
-    NSData *pcm = ReadWavFloatsAt(wavPath);
-    if (!pcm.length) { if (errorOut) *errorOut = @"the recording couldn't be read"; return nil; }
-    if (!server || ![server waitUntilReady:30]) return BoloTranscribeSegments(cfg, wavPath, language, errorOut);
-    const float *s = pcm.bytes;
-    NSUInteger n = pcm.length / sizeof(float);
-    BOOL autoLang = [language isEqualToString:@"auto"];
-    NSString *prompt = BoloWhisperPrompt(language, BoloPromptWords(cfg));
+// Hears one piece of a meeting (samples s, already cut) and adds its sentences to segs, timed from offsetMs.
+// NO if the background Whisper didn't answer.
+static BOOL TranscribeMeetingPiece(BoloConfig *cfg, BoloWhisperServer *server, const float *s, NSUInteger a, NSUInteger len,
+                                   double offsetMs, NSString *language, NSString *prompt, NSMutableArray *segs) {
     NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"bolo-meeting-%@.wav", NSUUID.UUID.UUIDString]];
-    NSMutableArray *segs = [NSMutableArray array];
-    for (NSArray *p in BoloMeetingPieces(s, n, 16000)) {
-        NSUInteger a = [p[0] unsignedIntegerValue], len = [p[1] unsignedIntegerValue];
-        BoloWriteWav(tmp, s + a, len, 16000);
-        int ctx = autoLang ? 0 : BoloAudioWindow(len / 16000.0);
-        if (ctx >= 1500) ctx = 0;
-        NSString *err = nil;
-        NSString *raw = [server transcribeWav:tmp language:language prompt:prompt audioCtx:ctx error:&err];
-        if (raw && ctx && LooksOff(raw, language)) raw = [server transcribeWav:tmp language:language prompt:prompt audioCtx:0 error:&err];
-        if (!raw) {
-            // The background Whisper went away mid-way: do the whole file the slower way instead.
-            [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
-            return BoloTranscribeSegments(cfg, wavPath, language, errorOut);
-        }
+    BoloWriteWav(tmp, s + a, len, 16000);
+    int ctx = [language isEqualToString:@"auto"] ? 0 : BoloAudioWindow(len / 16000.0);
+    if (ctx >= 1500) ctx = 0;
+    NSString *err = nil;
+    NSString *raw = [server transcribeWav:tmp language:language prompt:prompt audioCtx:ctx error:&err];
+    if (raw && ctx && LooksOff(raw, language)) raw = [server transcribeWav:tmp language:language prompt:prompt audioCtx:0 error:&err];
+    [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
+    if (!raw) return NO;
+    {
         NSString *text = BoloPostProcess(raw, language, cfg);
-        if (!text.length) continue;
-        if (BoloIsSilencePhrase(text) && BoloVoicedSeconds(s + a, len, 16000) < 0.35) continue;
+        if (!text.length) return YES;
+        if (BoloIsSilencePhrase(text) && BoloVoicedSeconds(s + a, len, 16000) < 0.35) return YES;
         // One line per sentence, as before; times shared out by length, since a piece has no word times.
         NSRegularExpression *sentRe = [NSRegularExpression regularExpressionWithPattern:@"[^.!?।]+[.!?।]*" options:0 error:nil];
         NSMutableArray<NSString *> *sents = [NSMutableArray array];
@@ -2032,16 +2487,96 @@ NSArray<NSDictionary *> *BoloTranscribeMeetingAudio(BoloConfig *cfg, BoloWhisper
             if (t.length) [sents addObject:t];
         }
         NSUInteger chars = 0; for (NSString *t in sents) chars += t.length;
-        double t0 = a / 16.0, span = len / 16.0, done = 0;
+        double t0 = offsetMs + a / 16.0, span = len / 16.0, done = 0;
         for (NSString *t in sents) {
             double from = t0 + span * done / MAX(chars, 1);
             done += t.length;
             [segs addObject:@{@"start": @(lround(from)), @"end": @(lround(t0 + span * done / MAX(chars, 1))), @"text": t}];
         }
     }
-    [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
+    return YES;
+}
+
+NSArray<NSDictionary *> *BoloTranscribeMeetingAudio(BoloConfig *cfg, BoloWhisperServer *server, NSString *wavPath, NSString *language, NSString **errorOut) {
+    NSData *pcm = ReadWavFloatsAt(wavPath);
+    if (!pcm.length) { if (errorOut) *errorOut = @"the recording couldn't be read"; return nil; }
+    if (!server || ![server waitUntilReady:30]) return BoloTranscribeSegments(cfg, wavPath, language, errorOut);
+    const float *s = pcm.bytes;
+    NSString *prompt = BoloWhisperPrompt(language, BoloPromptWords(cfg));
+    NSMutableArray *segs = [NSMutableArray array];
+    for (NSArray *p in BoloMeetingPieces(s, pcm.length / sizeof(float), 16000)) {
+        // The background Whisper went away mid-way: do the whole file the slower way instead.
+        if (!TranscribeMeetingPiece(cfg, server, s, [p[0] unsignedIntegerValue], [p[1] unsignedIntegerValue], 0, language, prompt, segs))
+            return BoloTranscribeSegments(cfg, wavPath, language, errorOut);
+    }
     return segs;
 }
+
+@implementation BoloMeetingChunker {
+    BoloConfig *_cfg;
+    BoloWhisperServer *_server;
+    NSString *_path, *_language, *_prompt;
+    NSUInteger _done;          // samples already heard
+    NSMutableArray *_segs;
+    BOOL _failed;
+}
+
+- (instancetype)initWithConfig:(BoloConfig *)cfg server:(BoloWhisperServer *)server wavPath:(NSString *)wavPath language:(NSString *)language {
+    if ((self = [super init])) {
+        _cfg = cfg; _server = server; _path = wavPath; _language = language;
+        _prompt = BoloWhisperPrompt(language, BoloPromptWords(cfg));
+        _segs = [NSMutableArray array];
+    }
+    return self;
+}
+
+- (double)secondsDone { @synchronized (self) { return _done / 16000.0; } }
+
+// The recording from _done to what's on disk now. The header is written only at the end, so the samples start at byte 44.
+- (NSData *)tail {
+    NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:_path];
+    if (!fh) return nil;
+    [fh seekToFileOffset:44 + (unsigned long long)_done * 2];
+    NSData *raw = [fh readDataToEndOfFile];
+    [fh closeFile];
+    NSUInteger n = raw.length / 2;
+    NSMutableData *out = [NSMutableData dataWithLength:n * sizeof(float)];
+    const int16_t *p = raw.bytes;
+    float *f = out.mutableBytes;
+    for (NSUInteger i = 0; i < n; i++) f[i] = p[i] / 32768.f;
+    return out;
+}
+
+- (void)hear:(BOOL)final {
+    if (_failed || ![_server waitUntilReady:final ? 30 : 1]) { if (final) _failed = YES; return; }
+    NSData *pcm = [self tail];
+    NSUInteger n = pcm.length / sizeof(float);
+    if (!n) return;
+    const float *s = pcm.bytes;
+    NSArray *pieces = BoloMeetingPieces(s, n, 16000);
+    // The last piece may still be going, so it waits for the next round, unless this is the end.
+    NSUInteger use = final ? pieces.count : (pieces.count ? pieces.count - 1 : 0), base = _done;
+    for (NSUInteger i = 0; i < use; i++) {
+        if (!final && self.shouldYield && self.shouldYield()) return;
+        NSUInteger a = [pieces[i][0] unsignedIntegerValue], len = [pieces[i][1] unsignedIntegerValue];
+        if (!TranscribeMeetingPiece(_cfg, _server, s, a, len, base / 16.0, _language, _prompt, _segs)) { _failed = YES; return; }
+        // Next round starts where the following piece starts (or after this one, at the end).
+        _done = base + (i + 1 < pieces.count ? [pieces[i + 1][0] unsignedIntegerValue] : a + len);
+    }
+    // A long quiet stretch has no pieces: skip over it, keeping the last 5 s in case someone is starting to talk.
+    if (!final && !pieces.count && n > 16000 * 60) _done = base + n - 16000 * 5;
+}
+
+- (void)catchUp { @synchronized (self) { [self hear:NO]; } }
+
+- (NSArray<NSDictionary *> *)finish {
+    @synchronized (self) {
+        [self hear:YES];
+        return _failed ? nil : [_segs copy];
+    }
+}
+
+@end
 
 BOOL BoloRepairWav(NSString *path, int sampleRate) {
     NSFileHandle *fh = [NSFileHandle fileHandleForUpdatingAtPath:path];
@@ -2305,7 +2840,7 @@ NSDictionary *BoloCoachMeeting(BoloConfig *cfg, NSString *transcript, NSString *
     for (NSArray *s in BoloCoachSkills()) [skills appendFormat:@"- \"%@\": %@\n", s[0], defs[s[0]]];
     NSString *prompt = [NSString stringWithFormat:
         @"You are an executive communication coach for {NAME}. A meeting transcript arrives on standard input.\n{ABOUT}"
-        @"Each paragraph starts with [HH:MM:SS] and a speaker: 'Me' is {NAME}, 'Others' is everyone else mixed together. "
+        @"Each paragraph starts with [HH:MM:SS] and a speaker: 'Me' is {NAME}, 'Others' is everyone else ('Others 1', 'Others 2' and so on when their voices were told apart). "
         @"{LANG}Transcription errors are possible, so never coach them on a word that looks misheard.\n\n"
         @"Meeting type: %@\n\n"
         @"Counted from the transcript: {NAME} spoke %@ words in %@ turns (%.0f%% of all words), longest turn %@ words, "

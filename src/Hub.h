@@ -3,6 +3,12 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+// "Hide Bolo when sharing your screen": every Bolo window is created through BoloCapturePrivacy so the setting
+// also covers windows made after it was switched on.
+extern BOOL BoloHideFromCapture;
+void BoloCapturePrivacy(NSWindow *w);
+void BoloApplyCapturePrivacy(void);
+
 // What the window and bar ask the app to do.
 @protocol BoloHubActions <NSObject>
 - (NSArray<NSDictionary *> *)hubHistoryRows;          // newest first, from BoloLoadHistory
@@ -21,6 +27,7 @@ NS_ASSUME_NONNULL_BEGIN
 // notetaker
 - (NSDictionary *)hubNotesState;            // {@"running": @BOOL, @"title": NSString, @"start": NSDate}
 - (void)hubStartNotes;
+- (void)hubStartRoomNotes;    // a call on the phone, on speaker beside the Mac
 - (void)hubStopNotes;
 - (NSString *)hubNotesFolder;
 - (BOOL)hubMeetingDetection;
@@ -39,6 +46,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)hubRegenerateSummaryInDir:(NSString *)dir completion:(void (^)(NSString *_Nullable error))done;
 - (void)hubAsk:(NSString *)question meetings:(NSArray<NSDictionary *> *)meetings
     completion:(void (^)(NSDictionary *_Nullable result, NSString *_Nullable error))done;
+// "Organise into folders": meetings are the unfiled ones ({"dir", "title", "date"}); returns [{"dir", "title", "folder"}] to review.
+- (void)hubOrganiseMeetings:(NSArray<NSDictionary *> *)meetings folders:(NSArray<NSString *> *)folders
+                 completion:(void (^)(NSArray<NSDictionary *> *_Nullable plan, NSString *_Nullable error))done;
 // coach
 - (NSString *)hubCoachModel;
 - (void)hubSetCoachModel:(NSString *)model;
@@ -63,6 +73,7 @@ NS_ASSUME_NONNULL_BEGIN
 // Deleting: a dictation is removed from history for good; a meeting's folder goes to the Bin. Returns an error or nil.
 - (nullable NSString *)hubDeleteDictationAt:(NSDate *)time text:(NSString *)text;
 - (nullable NSString *)hubTrashMeetingInDir:(NSString *)dir;
+- (void)hubTranscribeMeetingInDir:(NSString *)dir;   // recordings saved but never turned into notes
 - (void)hubSetSetting:(NSString *)key value:(id)value;
 @end
 
