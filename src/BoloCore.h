@@ -402,6 +402,12 @@ NSDictionary<NSString *, NSNumber *> *BoloTranscriptStats(NSString *transcriptMa
 //  "moments": [{"at", "said", "better", "why", "skill"}], "closing", "questions": [{"text", "why"}],
 //  "share", "did_well": [str], "next_time", "stats": {...}, "model", "created": ISO date}
 // voice: BoloVoiceMetrics for the meeting, or nil; with it, voice and pace are scored from the audio.
+// Asks for up to two more rewrites for one scorecard skill and returns the report with them added (and the skill
+// marked as searched, so an empty answer isn't offered again). Nil and an error if the AI didn't answer.
+NSDictionary *_Nullable BoloFindSkillMoments(BoloConfig *cfg, NSString *transcript, NSDictionary *report, NSString *skill,
+                                             NSString *_Nullable *_Nullable errorOut);
+// The parsing half of that, for tests: adds the reply's moments under this skill, skipping repeats.
+NSDictionary *_Nullable BoloAddSkillMoments(NSDictionary *report, NSString *skill, NSString *reply);
 NSDictionary *_Nullable BoloCoachMeeting(BoloConfig *cfg, NSString *transcriptMarkdown, NSString *type,
                                          NSDictionary *_Nullable voice, NSString *_Nullable *_Nullable errorOut);
 

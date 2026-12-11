@@ -1313,15 +1313,20 @@ NSDictionary *BoloWeekView(NSArray<NSDictionary *> *gymLog, NSArray<NSDictionary
     NSDate *end = [cal dateByAddingUnit:NSCalendarUnitDay value:7 toDate:start options:0];
     NSMutableSet *practised = [NSMutableSet set];
     for (NSDictionary *e in gymLog) if ([e[@"date"] isKindOfClass:[NSDate class]]) [practised addObject:[cal startOfDayForDate:e[@"date"]]];
-    NSMutableArray *days = [NSMutableArray array];
-    for (NSInteger i = 0; i < 7; i++)
-        [days addObject:@([practised containsObject:[cal startOfDayForDate:[cal dateByAddingUnit:NSCalendarUnitDay value:i toDate:start options:0]]])];
     NSMutableArray *inWeek = [NSMutableArray array];
     NSMutableSet *dictDays = [NSMutableSet set];
     for (NSDictionary *r in rows) {
         NSDate *t = r[@"time"];
         if (![t isKindOfClass:[NSDate class]] || [t compare:start] == NSOrderedAscending || [t compare:end] != NSOrderedAscending) continue;
         [inWeek addObject:r]; [dictDays addObject:[cal startOfDayForDate:t]];
+    }
+    // A day lights up if you used Bolo at all: dictated, or practised in the Voice gym.
+    NSMutableArray *days = [NSMutableArray array], *dayKinds = [NSMutableArray array];
+    for (NSInteger i = 0; i < 7; i++) {
+        NSDate *d = [cal startOfDayForDate:[cal dateByAddingUnit:NSCalendarUnitDay value:i toDate:start options:0]];
+        BOOL p = [practised containsObject:d], dict = [dictDays containsObject:d];
+        [days addObject:@(p || dict)];
+        [dayKinds addObject:p && dict ? @"Dictated and practised" : p ? @"Practised" : dict ? @"Dictated" : @""];
     }
     NSDictionary *st = BoloHistoryStats(inWeek, now);
     NSString *label = offset == 0 ? @"This week" : offset == -1 ? @"Last week" : nil;
@@ -1335,7 +1340,7 @@ NSDictionary *BoloWeekView(NSArray<NSDictionary *> *gymLog, NSArray<NSDictionary
         df.dateFormat = @"d MMM";
         label = [NSString stringWithFormat:@"%@ to %@", a, [df stringFromDate:last]];
     }
-    return @{@"offset": @(offset), @"earliest": @(earliest), @"start": start, @"label": label, @"days": days,
+    return @{@"offset": @(offset), @"earliest": @(earliest), @"start": start, @"label": label, @"days": days, @"dayKinds": dayKinds,
              @"words": st[@"totalWords"], @"wpm": st[@"wpm"], @"dictDays": @(dictDays.count)};
 }
 
@@ -3146,6 +3151,22 @@ NSString *BoloResolveWebinarType(NSString *type, NSString *transcript) {
     return [BoloTranscriptStats(transcript)[@"talkShare"] doubleValue] > 0.5 ? @"hosting" : type;
 }
 
+static NSDictionary *CoachSkillDefs(BOOL audio) {
+    return @{
+        @"voice": audio ? @"Voice and resonance, from the audio measurements: pitch variety (under about 4 semitones sounds flat, 6 or more sounds lively; these are rough guides), "
+                          @"a steady but not flat volume, and not trailing off at the ends of turns. Do not judge how deep their voice is."
+                        : @"Voice and resonance. Needs audio, which you do not have: ALWAYS null.",
+        @"pace": audio ? @"Pace and pauses, from the audio measurements: speaking rate (roughly 130 to 170 words per minute is easy to follow in a meeting; this is a rough guide), "
+                         @"rushing in the fastest turn, and whether they use deliberate pauses. Also use the text: run-on turns that never land."
+                       : @"Pace and pauses: signs of rushing, run-on turns that never land, or a pause before a key point. Text gives weak evidence; null unless clear.",
+        @"structure": @"Structure on the spot: does each turn lead with the point, then why it matters, then the next step (What / So what / Now what)? Rambling or a buried ask scores low.",
+        @"assertive": @"Assertive language: hedges ('I think', 'just', 'maybe', 'kind of'), apologising, asking permission to speak, trailing off. Fewer is better.",
+        @"warmth": @"Warmth and competence: acknowledging people and using names AND being specific with numbers, decisions and owners. Both are needed.",
+        @"rapport": @"Rapport: building on what others said, matching the room's pace and energy (compare their pace with the others' if measured), not talking over people, curiosity over cleverness.",
+        @"story": @"Storytelling: specific examples and moments instead of vague updates; relive rather than report; end on the lesson.",
+        @"composure": @"Composure: staying clear under pushback or a hard question; no defensive over-explaining. Null if nothing tested them."};;
+}
+
 NSDictionary *BoloCoachMeeting(BoloConfig *cfg, NSString *transcript, NSString *type, NSDictionary *voice, NSString **errorOut) {
     if (!BoloMeetingTypeIsCoached(type)) {
         if (errorOut) *errorOut = @"Personal meetings are never coached.";
@@ -3160,19 +3181,7 @@ NSDictionary *BoloCoachMeeting(BoloConfig *cfg, NSString *transcript, NSString *
     }
     NSMutableString *skills = [NSMutableString string];
     BOOL audio = voiceLine.length > 0;
-    NSDictionary *defs = @{
-        @"voice": audio ? @"Voice and resonance, from the audio measurements: pitch variety (under about 4 semitones sounds flat, 6 or more sounds lively; these are rough guides), "
-                          @"a steady but not flat volume, and not trailing off at the ends of turns. Do not judge how deep their voice is."
-                        : @"Voice and resonance. Needs audio, which you do not have: ALWAYS null.",
-        @"pace": audio ? @"Pace and pauses, from the audio measurements: speaking rate (roughly 130 to 170 words per minute is easy to follow in a meeting; this is a rough guide), "
-                         @"rushing in the fastest turn, and whether they use deliberate pauses. Also use the text: run-on turns that never land."
-                       : @"Pace and pauses: signs of rushing, run-on turns that never land, or a pause before a key point. Text gives weak evidence; null unless clear.",
-        @"structure": @"Structure on the spot: does each turn lead with the point, then why it matters, then the next step (What / So what / Now what)? Rambling or a buried ask scores low.",
-        @"assertive": @"Assertive language: hedges ('I think', 'just', 'maybe', 'kind of'), apologising, asking permission to speak, trailing off. Fewer is better.",
-        @"warmth": @"Warmth and competence: acknowledging people and using names AND being specific with numbers, decisions and owners. Both are needed.",
-        @"rapport": @"Rapport: building on what others said, matching the room's pace and energy (compare their pace with the others' if measured), not talking over people, curiosity over cleverness.",
-        @"story": @"Storytelling: specific examples and moments instead of vague updates; relive rather than report; end on the lesson.",
-        @"composure": @"Composure: staying clear under pushback or a hard question; no defensive over-explaining. Null if nothing tested them."};
+    NSDictionary *defs = CoachSkillDefs(audio);
     for (NSArray *s in BoloCoachSkills()) [skills appendFormat:@"- \"%@\": %@\n", s[0], defs[s[0]]];
     NSString *prompt = [NSString stringWithFormat:
         @"You are an executive communication coach for {NAME}. A meeting transcript arrives on standard input.\n{ABOUT}"
@@ -3193,8 +3202,9 @@ NSDictionary *BoloCoachMeeting(BoloConfig *cfg, NSString *transcript, NSString *
         @" \"next_time\": \"one concrete thing to try in the next meeting like this\",\n"
         @" \"learned\": \"the updated note on {NAME} described below\",\n"
         @" \"bbg\": [{\"at\": \"HH:MM:SS\", \"kind\": \"ask|answer|update\", \"said\": \"what {NAME} said, quoted closely\", \"brief\": \"yes|partly|no\", \"brilliant\": \"yes|partly|no\", \"gone\": \"yes|partly|no\", \"note\": \"one short sentence on the part to fix\", \"rewrite\": \"a version they could say in about 30 seconds\"}]}\n"
-        @"Rules: include all 8 skills in that order. 2 to 4 moments, picking the turns where a better version would have changed how they came across most; "
-        @"moments must come from Me paragraphs. Rewrites keep their facts and intent: never invent numbers, names, dates or commitments; where a specific is "
+        @"Rules: include all 8 skills in that order. Moments: one for each scored skill below 8 (except voice, which a rewrite can't fix), "
+        @"lowest scores first, each tagged with that skill's key, using the Me paragraph that shows it most clearly; skip a skill only when no Me paragraph shows it, "
+        @"and never stretch a moment to fit. Moments must come from Me paragraphs. Rewrites keep their facts and intent: never invent numbers, names, dates or commitments; where a specific is "
         @"needed but unknown, write it as [number] or [date]. Keep rewrites short enough to say in one breath or two, in natural spoken English{MIX}. "
         @"Write every note, headline and tip TO {NAME} in the second person ('you opened with...'), never about them. 'closing' is required when they led; otherwise only if a recap from them would have helped. "
         @"'questions': up to 3, required for listening and webinar meetings. 'share' only for webinars. "
@@ -3232,6 +3242,78 @@ NSDictionary *BoloCoachMeeting(BoloConfig *cfg, NSString *transcript, NSString *
     return nil;
 }
 
+static NSMutableArray *CoachMoments(id list, NSString *skill) {
+    NSMutableArray *moments = [NSMutableArray array];
+    for (id m in ([list isKindOfClass:[NSArray class]] ? list : @[])) {
+        if (![m isKindOfClass:[NSDictionary class]] || !Str(m[@"better"]).length) continue;
+        [moments addObject:@{@"at": Stamp(m[@"at"]), @"said": Str(m[@"said"]), @"better": Str(m[@"better"]),
+                             @"why": Str(m[@"why"]), @"skill": skill ?: Str(m[@"skill"])}];
+    }
+    return moments;
+}
+
+NSDictionary *BoloAddSkillMoments(NSDictionary *report, NSString *skill, NSString *reply) {
+    NSMutableDictionary *out = [report mutableCopy];
+    NSRange open = [reply ?: @"" rangeOfString:@"{"], close = [reply ?: @"" rangeOfString:@"}" options:NSBackwardsSearch];
+    id json = open.location != NSNotFound && close.location != NSNotFound && close.location > open.location
+        ? [NSJSONSerialization JSONObjectWithData:[[reply substringWithRange:NSMakeRange(open.location, close.location - open.location + 1)]
+                                                  dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil] : nil;
+    if (![json isKindOfClass:[NSDictionary class]]) return nil;
+    NSMutableArray *found = CoachMoments(json[@"moments"], skill);
+    NSMutableArray *all = [([report[@"moments"] isKindOfClass:[NSArray class]] ? report[@"moments"] : @[]) mutableCopy];
+    NSMutableSet *have = [NSMutableSet set];
+    for (NSDictionary *m in all) [have addObject:[NSString stringWithFormat:@"%@|%@", m[@"at"], m[@"skill"]]];
+    for (NSDictionary *m in found) {
+        NSString *k = [NSString stringWithFormat:@"%@|%@", m[@"at"], skill];
+        if ([have containsObject:k]) continue;
+        [have addObject:k];
+        [all addObject:BoloHumanize(m)];
+    }
+    out[@"moments"] = all;
+    // Remember the skill was looked at, so an empty search isn't offered again.
+    NSMutableOrderedSet *searched = [NSMutableOrderedSet orderedSetWithArray:[report[@"searchedSkills"] isKindOfClass:[NSArray class]] ? report[@"searchedSkills"] : @[]];
+    [searched addObject:skill];
+    out[@"searchedSkills"] = searched.array;
+    return out;
+}
+
+NSDictionary *BoloFindSkillMoments(BoloConfig *cfg, NSString *transcript, NSDictionary *report, NSString *skill, NSString **errorOut) {
+    NSDictionary *note = nil;
+    for (NSDictionary *s in report[@"skills"]) if ([s[@"key"] isEqualToString:skill]) note = s;
+    NSMutableArray *taken = [NSMutableArray array];
+    for (NSDictionary *m in report[@"moments"]) if ([m[@"skill"] isEqualToString:skill] && [m[@"at"] length]) [taken addObject:m[@"at"]];
+    BOOL audio = [report[@"stats"][@"voice"] isKindOfClass:[NSDictionary class]];
+    NSString *prompt = [NSString stringWithFormat:
+        @"You are an executive communication coach for {NAME}. A meeting transcript arrives on standard input.\n{ABOUT}"
+        @"Each paragraph starts with [HH:MM:SS] and a speaker: 'Me' is {NAME}, 'Others' is everyone else. "
+        @"{LANG}Transcription errors are possible, so never coach them on a word that looks misheard.\n\n"
+        @"Focus on one skill only: %@\n%@%@"
+        @"Find up to 2 Me paragraphs where this skill could have been stronger, and rewrite them.\n"
+        @"Reply with ONE JSON object only (no prose, no code fences):\n"
+        @"{\"moments\": [{\"at\": \"HH:MM:SS\", \"said\": \"what {NAME} said, quoted closely from a Me paragraph\", "
+        @"\"better\": \"how they could have said it, ready to speak aloud\", \"why\": \"one short sentence\"}]}\n"
+        @"Rules: moments must come from Me paragraphs. Rewrites keep their facts and intent: never invent numbers, names, dates or commitments; "
+        @"where a specific is needed but unknown, write it as [number] or [date]. Keep rewrites short enough to say in one breath or two, "
+        @"in natural spoken English{MIX}. Write 'why' TO {NAME} in the second person. If no Me paragraph really shows this skill, reply {\"moments\": []} "
+        @"rather than stretching one to fit.%@",
+        CoachSkillDefs(audio)[skill] ?: skill,
+        [note[@"note"] length] ? [NSString stringWithFormat:@"Your earlier note on this skill: %@\n", note[@"note"]] : @"",
+        taken.count ? [NSString stringWithFormat:@"Already covered, so pick other moments: %@\n", [taken componentsJoinedByString:@", "]] : @"",
+        BoloHumanStyle()];
+    prompt = BoloPersonalize(cfg, prompt);
+    NSString *err = nil;
+    NSString *model = cfg.coachModel.length ? cfg.coachModel : cfg.claudeModel;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        NSString *reply = AskClaude(cfg, model, prompt, transcript, 300, &err);
+        if (!reply) break;
+        NSDictionary *out = BoloAddSkillMoments(report, skill, reply);
+        if (out) return out;
+        err = @"The reply wasn't in the expected format";
+    }
+    if (errorOut) *errorOut = err;
+    return nil;
+}
+
 NSDictionary *BoloParseCoachJSON(NSString *reply, NSString *type, NSDictionary *stats) {
     if (!reply.length) return nil;
     NSRange open = [reply rangeOfString:@"{"], close = [reply rangeOfString:@"}" options:NSBackwardsSearch];
@@ -3256,12 +3338,7 @@ NSDictionary *BoloParseCoachJSON(NSString *reply, NSString *type, NSDictionary *
                             @"note": usable ? Str(s[@"note"]) : (isVoice && !audio ? @"Needs this meeting's audio." : Str(s[@"note"])),
                             @"at": Stamp(s[@"at"])}];
     }
-    NSMutableArray *moments = [NSMutableArray array];
-    for (id m in ([json[@"moments"] isKindOfClass:[NSArray class]] ? json[@"moments"] : @[])) {
-        if (![m isKindOfClass:[NSDictionary class]] || !Str(m[@"better"]).length) continue;
-        [moments addObject:@{@"at": Stamp(m[@"at"]), @"said": Str(m[@"said"]), @"better": Str(m[@"better"]),
-                             @"why": Str(m[@"why"]), @"skill": Str(m[@"skill"])}];
-    }
+    NSMutableArray *moments = CoachMoments(json[@"moments"], nil);
     NSMutableArray *questions = [NSMutableArray array];
     for (id q in ([json[@"questions"] isKindOfClass:[NSArray class]] ? json[@"questions"] : @[])) {
         NSString *t = [q isKindOfClass:[NSString class]] ? Str(q) : Str([q isKindOfClass:[NSDictionary class]] ? q[@"text"] : nil);

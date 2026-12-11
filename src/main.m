@@ -2259,6 +2259,25 @@ static NSString *ReminderStampPath(void) { return [[BoloConfig supportDir] strin
         dispatch_async(dispatch_get_main_queue(), ^{ done(err); });
     });
 }
+- (void)hubFindMomentsForSkill:(NSString *)skill inDir:(NSString *)dir completion:(void (^)(NSString *))done {
+    BoloConfig *cfg = _cfg;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *md = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"transcript.md"] encoding:NSUTF8StringEncoding error:nil];
+        NSString *path = [dir stringByAppendingPathComponent:@"coach.json"];
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        NSDictionary *report = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        NSString *err = nil;
+        if (!md.length || ![report isKindOfClass:[NSDictionary class]]) err = @"This meeting has no coaching to add to.";
+        else {
+            NSDictionary *out = BoloFindSkillMoments(cfg, md, report, skill, &err);
+            if (out) {
+                [[NSJSONSerialization dataWithJSONObject:out options:NSJSONWritingPrettyPrinted error:nil] writeToFile:path atomically:YES];
+                [BoloCoachMarkdown(out) writeToFile:[dir stringByAppendingPathComponent:@"coach.md"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            } else if (!err) err = @"No rewrites came back.";
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{ done(err); });
+    });
+}
 - (NSString *)hubBarEdge { return _cfg.barEdge ?: @"bottom"; }
 - (double)hubBarPosition { return _cfg.barPosition; }
 - (void)hubSetBarEdge:(NSString *)edge position:(double)position {
@@ -2938,6 +2957,7 @@ static void RenderPill(PillView *v, NSString *path, NSColor *bg) {
 - (void)hubTranscribeMeetingInDir:(NSString *)dir {}
 - (void)hubStartRoomNotes {}
 - (void)hubCoachMeetingInDir:(NSString *)dir completion:(void (^)(NSString *))done { done(nil); }
+- (void)hubFindMomentsForSkill:(NSString *)skill inDir:(NSString *)dir completion:(void (^)(NSString *))done { done(nil); }
 @end
 
 static void SaveView(NSView *v, NSString *path) {

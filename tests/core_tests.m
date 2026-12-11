@@ -447,6 +447,18 @@ int main(int argc, const char *argv[]) {
         CheckTrue(@"voice is never scored from text", cr && cr[@"skills"][0][@"score"] == [NSNull null]);
         Check(@"moment time tidied", cr[@"moments"][0][@"at"], @"00:00:01");
         NSDictionary *cr2 = BoloParseCoachJSON(@"{\"headline\": \"x\", \"skills\": [{\"key\": \"structure\", \"score\": 8}, {\"key\": \"assertive\", \"score\": 5}, {\"key\": \"rapport\", \"score\": 7}]}", @"leading", cs);
+        {
+            // More rewrites for one skill: tagged with that skill, repeats skipped, and the skill remembered as searched.
+            NSDictionary *base = @{@"moments": @[@{@"at": @"00:01:00", @"said": @"a", @"better": @"b", @"why": @"", @"skill": @"structure"}]};
+            NSDictionary *more = BoloAddSkillMoments(base, @"story",
+                @"{\"moments\": [{\"at\": \"00:05:00\", \"said\": \"we did a thing\", \"better\": \"Last March we lost a client, and here's what we changed.\", \"why\": \"x\", \"skill\": \"rapport\"},"
+                @" {\"at\": \"00:05:00\", \"said\": \"again\", \"better\": \"dup\"}]}");
+            CheckTrue(@"skill rewrites are added under the picked skill, once", [more[@"moments"] count] == 2
+                      && [more[@"moments"][1][@"skill"] isEqualToString:@"story"] && [more[@"searchedSkills"] isEqualToArray:@[@"story"]]);
+            NSDictionary *none = BoloAddSkillMoments(base, @"story", @"{\"moments\": []}");
+            CheckTrue(@"no rewrite found still marks the skill searched", [none[@"moments"] count] == 1 && [none[@"searchedSkills"] containsObject:@"story"]);
+            CheckTrue(@"a garbled reply adds nothing", BoloAddSkillMoments(base, @"story", @"sorry") == nil);
+        }
         NSDictionary *web = BoloParseCoachJSON(@"{\"headline\": \"x\", \"skills\": [{\"key\": \"structure\", \"score\": 2}]}", @"webinar", cs);
         NSDictionary *prof = BoloCoachProfile(@[cr, cr2, web, @{@"type": @"personal", @"skills": @[@{@"key": @"story", @"score": @1}]}]);
         CheckTrue([NSString stringWithFormat:@"profile counts 2 meetings (got %@), webinar and personal skipped", prof[@"meetings"]], [prof[@"meetings"] intValue] == 2);
@@ -721,6 +733,8 @@ int main(int argc, const char *argv[]) {
                           && [w1[@"days"][1] boolValue] && [w1[@"words"] intValue] == 50 && [w1[@"dictDays"] intValue] == 1
                           && [wfar[@"offset"] intValue] == -2 && [wfar[@"label"] isEqualToString:@"16 to 22 Nov"] && [wfar[@"words"] intValue] == 120
                           && [wahead[@"offset"] intValue] == 0);
+                CheckTrue(@"week strip lights a day you only dictated", [wfar[@"days"][1] boolValue] && ![wfar[@"days"][2] boolValue]
+                          && [wfar[@"dayKinds"][1] isEqualToString:@"Dictated"] && [w1[@"dayKinds"][1] isEqualToString:@"Dictated and practised"]);
             }
             // Pace counts your pauses as part of speaking, so pausing well doesn't make you look faster
             {

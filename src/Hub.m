@@ -3153,6 +3153,7 @@ static NSString *SkillLabel(NSString *key) {
 - (void)setTab:(NSInteger)tab;   // 0 = You (profile and path), 1 = Coaching (meetings)
 @property (nonatomic, copy) void (^onPractise)(NSDictionary *rep);   // send a line to the Voice gym
 @property (nonatomic, copy) void (^onOpenGymPath)(void);            // the path tab of the Voice gym
+- (void)pickSkill:(NSString *)key;   // show only that scorecard skill's rewrites (again to show all)
 @end
 
 @implementation CoachView {
@@ -3164,6 +3165,8 @@ static NSString *SkillLabel(NSString *key) {
     NSDictionary *_report, *_path;
     NSString *_coachingDir, *_error;
     NSInteger _tab;              // 0 = You (profile and path), 1 = Meetings
+    NSString *_skillFilter;      // the scorecard skill picked, so only its rewrites show; nil shows all
+    NSString *_findingSkill, *_findError;
 }
 
 - (instancetype)initWithActions:(id<BoloHubActions>)actions {
@@ -3212,6 +3215,7 @@ static NSString *SkillLabel(NSString *key) {
     _tab = 1;
     _selected = idx;
     _error = nil;
+    _skillFilter = nil; _findError = nil;
     [self loadReport];
     [self rebuild];
     [_scroll.contentView scrollToPoint:NSZeroPoint];
@@ -3253,6 +3257,29 @@ static NSString *SkillLabel(NSString *key) {
         me->_coachingDir = nil;
         me->_error = err;
         [me reload];
+    }];
+}
+
+- (void)pickSkill:(NSString *)key {
+    _skillFilter = [_skillFilter isEqualToString:key] ? nil : key;
+    _findError = nil;
+    [self rebuild];
+}
+
+- (void)findMomentsPressed {
+    NSDictionary *m = [self current];
+    NSString *skill = _skillFilter;
+    if (!m || !skill || _findingSkill) return;
+    _findingSkill = skill; _findError = nil;
+    [self rebuild];
+    __weak typeof(self) weakSelf = self;
+    [_actions hubFindMomentsForSkill:skill inDir:m[@"dir"] completion:^(NSString *err) {
+        CoachView *me = weakSelf;
+        if (!me) return;
+        me->_findingSkill = nil;
+        me->_findError = err;
+        [me loadReport];
+        [me rebuild];
     }];
 }
 
@@ -3864,6 +3891,46 @@ static NSString *ShortDate(NSDate *d) {
                       @"prompt": mo[@"said"] ?: @"", @"prompts": @[mo[@"said"] ?: @""], @"limit": @45, @"needsClaude": @YES});
 }
 
+- (void)showAllMoments { _skillFilter = nil; _findError = nil; [self rebuild]; }
+
+// The picked skill has no rewrite yet: say why, and offer to look for one.
+- (CGFloat)buildNoMomentsIn:(NSView *)card r:(NSDictionary *)r x:(CGFloat)x y:(CGFloat)y w:(CGFloat)w {
+    NSString *name = [SkillLabel(_skillFilter) lowercaseString];
+    BOOL searched = [r[@"searchedSkills"] isKindOfClass:[NSArray class]] && [r[@"searchedSkills"] containsObject:_skillFilter];
+    BOOL finding = [_findingSkill isEqualToString:_skillFilter];
+    NSString *msg = [_skillFilter isEqualToString:@"voice"]
+        ? @"Voice is about how you sound, so there's no line to rewrite. The Voice gym has drills for pitch, volume and finishing your sentences."
+        : finding ? [NSString stringWithFormat:@"Looking through the transcript for %@ moments\u2026", name]
+        : searched ? [NSString stringWithFormat:@"Nothing you said in this meeting shows %@ clearly enough to rewrite.", name]
+        : [NSString stringWithFormat:@"This meeting's coaching didn't pick a moment for %@. Bolo can look through the transcript for one or two.", name];
+    FlippedView *box = [FlippedView new];
+    box.fill = Track(); box.radius = 14;
+    NSTextField *t = Para(msg, Sans(13.5, NSFontWeightRegular), Ink());
+    CGFloat h = FieldHeight(t, w - 32);
+    t.frame = NSMakeRect(16, 16, w - 32, h);
+    [box addSubview:t];
+    CGFloat by = 16 + h + 12;
+    if (!searched && !finding && ![_skillFilter isEqualToString:@"voice"]) {
+        NSButton *find = [NSButton buttonWithTitle:[NSString stringWithFormat:@"Find %@ moments", name] target:self action:@selector(findMomentsPressed)];
+        find.bezelStyle = NSBezelStyleRounded; find.font = Sans(12.5, NSFontWeightSemibold);
+        find.enabled = _findingSkill == nil;
+        [find sizeToFit];
+        find.frame = NSMakeRect(12, by, find.frame.size.width + 12, 26);
+        [box addSubview:find];
+        by += 34;
+    }
+    if (_findError.length) {
+        NSTextField *e = Para(_findError, Sans(12, NSFontWeightRegular), WarnInk());
+        CGFloat eh = FieldHeight(e, w - 32);
+        e.frame = NSMakeRect(16, by, w - 32, eh);
+        [box addSubview:e];
+        by += eh + 10;
+    }
+    box.frame = NSMakeRect(x, y, w, by + 4);
+    [card addSubview:box];
+    return y + by + 16;
+}
+
 - (CGFloat)buildReportBody:(NSDictionary *)r in:(NSView *)card y:(CGFloat)y x:(CGFloat)in w:(CGFloat)cw {
     NSDictionary *st = r[@"stats"];
     // The headline in a dark band, with the counts that back it up.
@@ -3903,10 +3970,13 @@ static NSString *ShortDate(NSDate *d) {
     BOOL two = cw >= 700;
     CGFloat leftW = two ? round(cw * 0.36) : cw, rightW = two ? cw - leftW - 24 : cw, rx = two ? in + leftW + 24 : in;
     CGFloat ly = y;
-    ly = [self put:Text(@"Scorecard", Display(18), Ink()) in:card x:in y:ly w:leftW] + 12;
+    ly = [self put:Text(@"Scorecard", Display(18), Ink()) in:card x:in y:ly w:leftW] + 4;
+    ly = [self put:Text(@"Click a skill to see its rewrites.", Sans(12, NSFontWeightRegular), Faint()) in:card x:in y:ly w:leftW] + 12;
     BOOL audio = [st[@"voice"] isKindOfClass:[NSDictionary class]];
+    __weak typeof(self) weakSelf = self;
     for (NSDictionary *s in r[@"skills"]) {
         BOOL scored = [s[@"score"] isKindOfClass:[NSNumber class]];
+        CGFloat rowTop = ly;
         double sc = scored ? [s[@"score"] doubleValue] : 0;
         NSTextField *nm = Text(SkillLabel(s[@"key"]), Sans(13.5, scored ? NSFontWeightMedium : NSFontWeightRegular), scored ? Ink() : Muted());
         nm.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -3935,6 +4005,20 @@ static NSString *ShortDate(NSDate *d) {
             NSString *note = [s[@"at"] length] ? [NSString stringWithFormat:@"%@ (%@)", s[@"note"], s[@"at"]] : s[@"note"];
             ly = [self put:Para(note, Sans(12, NSFontWeightRegular), Muted()) in:card x:in y:ly w:leftW] + 10;
         } else ly += 4;
+        if (!scored) continue;
+        BOOL picked = [_skillFilter isEqualToString:s[@"key"]];
+        if (picked) {
+            FlippedView *hl = [FlippedView new];
+            hl.fill = Track(); hl.border = Indigo(); hl.radius = 12;
+            hl.frame = NSMakeRect(in - 10, rowTop - 7, leftW + 20, ly - rowTop + 4);
+            [card addSubview:hl positioned:NSWindowBelow relativeTo:nil];
+        }
+        // The whole row is the button; the note text stays selectable underneath only when not over it.
+        BlockButton *row = [BlockButton withTitle:@"" image:nil handler:^(BlockButton *b) { [weakSelf pickSkill:b.identifier]; }];
+        row.identifier = s[@"key"];
+        row.toolTip = picked ? @"Show rewrites for every skill" : [NSString stringWithFormat:@"Show rewrites for %@", SkillLabel(s[@"key"])];
+        row.frame = NSMakeRect(in - 10, rowTop - 7, leftW + 20, ly - rowTop + 4);
+        [card addSubview:row];
     }
     if ([r[@"next_time"] length]) {
         ly += 8;
@@ -3948,11 +4032,28 @@ static NSString *ShortDate(NSDate *d) {
 
     CGFloat ry = two ? y : ly + 28;
     NSArray *moments = r[@"moments"];
-    if (moments.count) {
-        ry = [self put:Text(@"Moments to rewrite", Display(18), Ink()) in:card x:rx y:ry w:rightW] + 12;
+    NSMutableArray<NSNumber *> *shown = [NSMutableArray array];   // indexes into moments, so Practise picks the right one
+    for (NSUInteger i = 0; i < moments.count; i++)
+        if (!_skillFilter || [moments[i][@"skill"] isEqualToString:_skillFilter]) [shown addObject:@(i)];
+    if (moments.count || _skillFilter) {
+        ry = [self put:Text(@"Moments to rewrite", Display(18), Ink()) in:card x:rx y:ry w:rightW] + 8;
+        if (_skillFilter) {
+            NSTextField *f = Text([NSString stringWithFormat:@"Showing %@", SkillLabel(_skillFilter)], Sans(13, NSFontWeightSemibold), Indigo());
+            [f sizeToFit];
+            f.frame = NSMakeRect(rx, ry + 3, f.frame.size.width + 4, 18);
+            [card addSubview:f];
+            NSButton *all = [NSButton buttonWithTitle:@"Show all" target:self action:@selector(showAllMoments)];
+            all.bezelStyle = NSBezelStyleRounded; all.font = Sans(12, NSFontWeightSemibold);
+            [all sizeToFit];
+            all.frame = NSMakeRect(NSMaxX(f.frame) + 10, ry - 1, all.frame.size.width + 8, 24);
+            [card addSubview:all];
+            ry += 32;
+        } else ry += 4;
+        if (_skillFilter && !shown.count) ry = [self buildNoMomentsIn:card r:r x:rx y:ry w:rightW];
         BOOL side = rightW >= 520;
         CGFloat qw = side ? (rightW - 10) / 2 : rightW;
-        for (NSUInteger i = 0; i < moments.count; i++) {
+        for (NSNumber *n in shown) {
+            NSUInteger i = n.unsignedIntegerValue;
             NSDictionary *mo = moments[i];
             NSMutableArray *parts = [NSMutableArray array];
             if ([mo[@"at"] length]) [parts addObject:mo[@"at"]];
@@ -6692,7 +6793,7 @@ static FlippedView *SessionRow(NSString *symbol, NSColor *tile, NSColor *tint, N
         d.fill = active ? SaffronC(1) : wTile; d.radius = 10;
         if (i == todayIdx && !active) { d.fill = nil; d.border = SaffronC(1); }
         d.frame = NSMakeRect(wi + i * (dw + 6), wy + 20, dw, 34);
-        d.toolTip = active ? @"Practised" : nil;
+        d.toolTip = active ? wk[@"dayKinds"][(NSUInteger)i] : nil;
         [week addSubview:d];
     }
     wy += 74;
@@ -6713,8 +6814,9 @@ static FlippedView *SessionRow(NSString *symbol, NSColor *tile, NSColor *tint, N
         PutIn(week, Text(nums[i][1], Sans(12, NSFontWeightRegular), wMuted), wi + i * nw, wy + 34, nw);
     }
     wy += 66;
-    wy = PutIn(week, Para(streak >= 7 ? [NSString stringWithFormat:@"%@ streak freezes saved.", g[@"freezes"]]
-                                      : @"Seven days in a row earns a streak freeze, so one missed day won't reset you.",
+    // The strip counts any use; the streak and its freezes come from the Voice gym alone, so say so.
+    wy = PutIn(week, Para(streak >= 7 ? [NSString stringWithFormat:@"%@ streak freezes saved from the Voice gym.", g[@"freezes"]]
+                                      : @"Practise in the Voice gym seven days in a row to earn a streak freeze, so one missed day won't reset you.",
                           Sans(13, NSFontWeightRegular), wMuted), wi, wy, wcw) + 12;
     NSButton *all = [self link:@"See all dictations" page:6 arg:nil];
     [all setFrameOrigin:NSMakePoint(wi, wy)];
@@ -7488,7 +7590,8 @@ static void ApplySavedAppearance(void) {
     if (getenv("BOLO_TALL_PREVIEW")) [_window setContentSize:NSMakeSize(getenv("BOLO_NARROW_PREVIEW") ? 820 : 1060, 3000)];
     _coachTab = 1; [_coach setTab:1];
     [self select:4];
-    [_coach selectIndex:index];
+    [_coach selectIndex:getenv("BOLO_COACH_INDEX") ? atoi(getenv("BOLO_COACH_INDEX")) : index];
+    if (getenv("BOLO_SKILL_FILTER")) [_coach pickSkill:@(getenv("BOLO_SKILL_FILTER"))];
     return _window.contentView;
 }
 
