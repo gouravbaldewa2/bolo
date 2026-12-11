@@ -75,6 +75,10 @@ void BoloApplyCapturePrivacy(void);
 - (nullable NSString *)hubTrashMeetingInDir:(NSString *)dir;
 - (void)hubTranscribeMeetingInDir:(NSString *)dir;   // recordings saved but never turned into notes
 - (void)hubSetSetting:(NSString *)key value:(id)value;
+// Guided setup. Facts is BoloSetupFacts (slow: call it off the main thread). Speech-ready is quick: whisper and the model are there.
+- (NSDictionary *)hubSetupFacts;
+- (BOOL)hubSpeechReady;
+- (void)hubTestAIEngine:(void (^)(NSString *_Nullable error))done;
 @end
 
 // The window's look, shared so the pill and the cue cards over other apps match it.

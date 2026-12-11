@@ -1,6 +1,6 @@
 # Bolo: a handover guide for non-technical people
 
-This guide assumes you have never used Terminal or written code. You don't need to. You'll copy a couple of lines, paste one long message into Claude Code, and Claude does the rest while explaining each step.
+This guide assumes you have never used Terminal or written code. You don't need to. Bolo's setup window checks what's already on your Mac and, for anything missing, shows the exact line to paste into Terminal, with a Copy button. It ticks each step off by itself once it's done.
 
 Set aside about 30 minutes. Most of that is waiting for downloads.
 
@@ -13,7 +13,7 @@ Bolo is a Mac app that lives in your menu bar.
 - **A speaking coach.** After a meeting, Bolo tells you how you came across and what to try next time. It learns your patterns over time.
 - **A voice gym.** Short daily exercises for pace, clarity and confidence, with drawings and voice guidance.
 
-Speech is turned into text **on your Mac**. Your audio never leaves the computer. Summaries and coaching are written by Claude, through your own Claude Code account.
+Speech is turned into text **on your Mac**. Your audio never leaves the computer. Summaries and coaching are written by an AI you choose: Claude Code, OpenAI's Codex, or Ollama, which runs free on your Mac. Only the transcript text is sent, never audio.
 
 ## Before you start: will it run on my Mac?
 
@@ -25,7 +25,7 @@ Check these first. Click the Apple menu (top left of the screen) and choose **Ab
 | macOS 14.4 (Sonoma) or newer | "macOS" line shows 14.4 or higher | Recording the other side of a call needs a feature Apple added in 14.4. |
 | At least 8 GB of memory, ideally 16 GB or more | "Memory" line | The speech model sits in memory while you dictate. More memory keeps everything else smooth. |
 | About 2 GB of free disk space | Apple menu > System Settings > General > Storage | The speech model alone is about 550 MB. |
-| A paid Claude plan (Pro or Max) | claude.ai > Settings | Claude Code, which writes summaries and coaching, needs one. |
+| An AI for notes: a paid Claude plan (Pro or Max), a ChatGPT plan that includes Codex, or nothing at all for Ollama | Your account settings on claude.ai or chatgpt.com | Something has to write the summaries and coaching. Ollama is free and private but writes simpler notes, and wants 16 GB of memory to do it well. |
 | A working microphone | Any Mac's built-in mic is fine | |
 
 **Hardware limits, plainly:**
@@ -38,11 +38,11 @@ Check these first. Click the Apple menu (top left of the screen) and choose **Ab
 
 ## What gets installed
 
-Claude Code installs all of this for you. Here's what each piece is, so nothing comes as a surprise.
+Bolo's setup window, or Claude Code if you go that way, installs all of this. Here's what each piece is, so nothing comes as a surprise.
 
 | Thing | What it is | Size | Cost |
 |---|---|---|---|
-| Claude Code | Claude, in Terminal. It installs Bolo for you and later writes your meeting summaries and coaching. | Small | Needs a paid Claude plan |
+| An AI for notes | Claude Code, Codex or Ollama. Writes your meeting summaries and coaching. You pick one in setup. | Small (Ollama's models are a few GB) | Claude and Codex need a paid plan. Ollama is free. |
 | Xcode Command Line Tools | Apple's free tools for turning code into an app | About 1 to 2 GB | Free |
 | Homebrew | A free, widely used installer for Mac tools | Small | Free |
 | whisper.cpp | The speech-to-text engine that runs on your Mac | Small | Free |
@@ -50,6 +50,12 @@ Claude Code installs all of this for you. Here's what each piece is, so nothing 
 | Voice splitter (optional) | sherpa-onnx and two small models that tell the voices on a call apart, so notes say Others 1, Others 2 and so on instead of lumping everyone together. Phone on speaker needs it too. | About 66 MB | Free |
 | Bolo | The app itself, built on your Mac | About 50 MB | Free |
 | A signing certificate (optional but recommended) | A private ID card for Bolo on your Mac, so macOS remembers its permissions after updates | Tiny | Free |
+
+## Two ways to install
+
+**The easy way: download the app.** Get `Bolo.zip` from the [Releases page](https://github.com/gouravbaldewa2/bolo/releases), double-click it, and drag Bolo into your Applications folder. The first time you open it, macOS says it can't check the app. Click **Done**, go to **System Settings > Privacy & Security**, scroll down and click **Open Anyway** next to Bolo. Then skip to [Step 3](#step-3-bolos-setup-window): the setup window walks you through everything else.
+
+**Building it yourself** gets you a signing certificate, so macOS keeps Bolo's permissions after updates. Follow Steps 1 to 3. The prompt works in Claude Code or in Codex.
 
 ## Step 1: install Claude Code
 
@@ -64,7 +70,7 @@ Claude Code installs all of this for you. Here's what each piece is, so nothing 
 
 ## Step 2: paste this prompt into Claude Code
 
-With Claude Code open in Terminal, copy everything in the box below and paste it in as one message.
+With Claude Code open in Terminal, copy everything in the box below and paste it in as one message. Codex works too. One thing to know about Codex: it runs in a protected space that often can't install Homebrew or download from GitHub. If it says it can't, tell it to give you the command, and paste that into a Terminal window yourself.
 
 ```text
 Please install the Bolo Mac app for me from https://github.com/gouravbaldewa2/bolo. I'm not technical, so explain each step in one plain sentence before you do it, and tell me clearly whenever I need to type my Mac password or click something.
@@ -90,7 +96,7 @@ If anything fails, explain what went wrong in plain English and try to fix it be
 
 ## Step 3: Bolo's setup window
 
-When Bolo opens for the first time, a setup window walks you through two short steps, plus an optional third.
+When Bolo opens for the first time, a setup window walks you through up to five short steps. It skips anything that's already done.
 
 **Tell Bolo about you.**
 
@@ -101,7 +107,7 @@ When Bolo opens for the first time, a setup window walks you through two short s
 
 You can change all of this later in **Settings > About you**.
 
-**Let Bolo in.** macOS protects your Mac by asking before any app can listen or type. Bolo needs four permissions. Click **Allow** next to each one, and a green tick appears once it's on.
+**Let Bolo in.** macOS protects your Mac by asking before any app can listen or type. Bolo needs four permissions. Click a card and its page in System Settings opens. Switch Bolo on there, come back, and a green tick appears.
 
 | Permission | Why Bolo needs it |
 |---|---|
@@ -111,6 +117,22 @@ You can change all of this later in **Settings > About you**.
 | Screen & System Audio Recording | To hear the other side of a call for meeting notes. Bolo never saves your screen. |
 
 If macOS says **"Quit & Reopen"**, click it. Bolo comes straight back to the same screen.
+
+**Set up the speech engine.** Only shown if something is missing. Bolo needs whisper.cpp (the speech-to-text engine) and the speech model (about 575 MB). The window shows one step at a time, in order:
+
+1. Apple's developer tools, if Homebrew isn't there yet. Paste `xcode-select --install` and click Install in the window that pops up.
+2. Homebrew. It asks for your Mac password. Nothing shows while you type it, which is normal. Press Return when it asks.
+3. whisper.cpp, with one line that uses Homebrew's full path, so it works even if Homebrew's "next steps" were never done.
+4. The speech model. Click **Download** and Bolo fetches it, or paste the command shown instead.
+
+Each step has a **Copy** button. Open Terminal (Cmd + Space, type Terminal, press Return), paste with Cmd + V and press Return. When the command finishes, the step ticks itself off within a few seconds.
+
+**Who writes your notes?** Pick Claude Code, Codex, Ollama or Not now. Bolo checks what's installed and shows only what's missing:
+
+- **Claude Code:** one install line, then sign in, then click **Test**.
+- **Codex:** Node first if it's missing (through Homebrew), then Codex, then `codex login`, then **Test**. If npm can't write to its usual folder, Bolo gives you a version of the command that installs into your home folder instead.
+- **Ollama:** a button opens the download page. Then open Ollama, and download a model with the line shown. Bolo picks a small model on 8 GB Macs and a bigger one on 16 GB or more. Click **Test** to check it answers.
+- **Not now:** meetings still get full transcripts. Pick an AI later in Settings, under AI engine.
 
 **Tell voices apart (optional).** If the voice splitter isn't on your Mac yet, the last step offers it. Click **Download** (about 66 MB) and meeting notes will say which person said what instead of putting everyone else under "Others". You can carry on while it downloads, or click **Skip for now** and add it later with the prompt in "Adding the voice splitter to a Bolo you already have" below. If you used the install prompt above, it's already there and this step doesn't appear.
 
@@ -152,9 +174,10 @@ Only meetings recorded after this get split. Older ones keep "Others" for everyo
 | Problem | Fix |
 |---|---|
 | Holding the key just types the letter | Accessibility or Input Monitoring is off. Open Bolo, click the warning strip's Allow button, and switch Bolo on. If it's already on, switch it off and on again. |
-| "Whisper not found" | Ask Claude Code: "Bolo says whisper isn't found, please fix it." |
+| "Whisper not found" | Quit and reopen Bolo. It looks for whisper.cpp in every usual place, including `~/.local/bin` where Codex sometimes puts it. If it's still missing, paste `/opt/homebrew/bin/brew install whisper-cpp` into Terminal. |
+| "codex: command not found" after installing Codex | Close Terminal and open a new window, or use the full path the setup window showed you. |
 | Meeting notes only have my voice | Screen & System Audio Recording is off. Turn it on in System Settings > Privacy & Security. |
-| No summary or coaching | Claude Code isn't signed in. Open Terminal, type `claude`, and sign in again. |
+| No summary or coaching | The AI isn't signed in or isn't running. For Claude Code, type `claude` in Terminal and sign in again. For Codex, run `codex login`. For Ollama, open the Ollama app. |
 | Everyone else on the call shows as "Others" | The voice splitter isn't set up. See "Adding the voice splitter to a Bolo you already have" above. |
 | Permissions keep switching off after updates | Step 8 of the install prompt was skipped. Ask Claude Code to run `scripts/make-signing-cert.sh` in `~/bolo`, then rebuild. |
 

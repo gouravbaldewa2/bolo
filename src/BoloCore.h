@@ -35,6 +35,7 @@ NS_ASSUME_NONNULL_BEGIN
 // or "ollama" (a model running on this Mac, so transcripts never leave it).
 @property (nonatomic, copy) NSString *aiEngine;
 @property (nonatomic, copy) NSString *codexPath;         // "" finds the codex command in the usual install places
+@property (nonatomic, copy) NSString *codexModel;        // "" lets Codex use its own default model
 @property (nonatomic, copy) NSString *ollamaURL;         // Ollama's local server
 @property (nonatomic, copy) NSString *ollamaModel;       // "" uses the first model Ollama has installed
 @property (nonatomic, copy) NSString *notesFolder;
@@ -162,10 +163,34 @@ NSString *BoloTranscriptMarkdown(NSString *title, NSDate *start, NSDate *end, NS
 BOOL BoloVoiceSplitInstalled(void);
 // The three downloads behind telling voices apart: url, bytes, and whether it is an archive to unpack.
 NSArray<NSDictionary *> *BoloVoiceSplitDownloads(void);
+
+#pragma mark - Guided setup
+// Finds a command-line tool the way the person's own Terminal would: the given places first, then their login shell's PATH.
+NSString *_Nullable BoloFindTool(NSString *name, NSArray<NSString *> *_Nullable places);
+// Where whisper-cli is on this Mac, wherever it was installed (Homebrew, /usr/local, ~/.local/bin, or the configured path).
+NSString *_Nullable BoloFindWhisper(BoloConfig *cfg);
+// What's on this Mac for setup to work from: tools, their paths, the speech model, Ollama, memory. Slow-ish
+// (runs a shell and asks Ollama), so call it off the main thread.
+NSDictionary *BoloSetupFacts(BoloConfig *cfg);
+// The ordered checklist for one setup step, worked out from the facts. kind is "speech" or "notes"; engine is
+// "claude", "codex", "ollama" or "none". Each item: id, title, detail, done (BOOL), and optionally command (a line
+// to paste into Terminal), button and buttonTitle (something Bolo does itself, like downloading the model).
+NSArray<NSDictionary *> *BoloSetupSteps(NSString *kind, NSString *_Nullable engine, NSDictionary *facts);
+// Ollama's context window for a prompt plus input of this many characters, so long meetings aren't cut off.
+NSInteger BoloOllamaContextSize(NSUInteger characters);
+// A model that fits this much memory alongside the speech engine.
+NSString *BoloOllamaSuggestedModel(double memoryGB);
+// Sends a one-line test prompt through the chosen AI engine, to prove it's installed and signed in.
+NSString *_Nullable BoloTestAIEngine(BoloConfig *cfg);
+// The Whisper model download Bolo offers in setup (url, bytes, makes), saved at cfg.model.
+NSDictionary *BoloSpeechModelDownload(void);
 // Downloads and unpacks them into dir (nil for Bolo's own speakers folder), skipping any already there.
 // progress gets 0 to 1 on the main queue; done gets nil or a sentence saying what went wrong.
 void BoloInstallVoiceSplit(NSString *_Nullable dir, NSArray<NSDictionary *> *_Nullable downloads,
                            void (^progress)(double fraction), void (^done)(NSString *_Nullable error));
+// Downloads files into dir (archives unpacked), skipping any already there. Same progress and done as above.
+void BoloDownloadFiles(NSString *dir, NSArray<NSDictionary *> *downloads,
+                       void (^progress)(double fraction), void (^done)(NSString *_Nullable error));
 // Who spoke when in a recording: [{"start": ms, "end": ms, "voice": 0-based}], or nil if it couldn't run.
 NSArray<NSDictionary *> *_Nullable BoloVoiceTurns(NSString *wavPath, NSString *_Nullable *_Nullable errorOut);
 // Folds voices heard only in scraps (under 30 s and 3% of the talk) into whoever spoke nearest. Exposed for tests.
@@ -237,6 +262,8 @@ NSArray<NSArray<NSString *> *> *BoloAIEngines(void);
 NSString *_Nullable BoloAIEngineProblem(BoloConfig *cfg);
 // Models installed in Ollama (empty if Ollama isn't running).
 NSArray<NSString *> *BoloOllamaModels(BoloConfig *cfg);
+// Models named in Codex's own settings file (~/.codex/config.toml), so the menu offers what Codex already knows.
+NSArray<NSString *> *BoloCodexModels(void);
 
 // Claude models offered in the window: @[@[alias, label], ...].
 NSArray<NSArray<NSString *> *> *BoloClaudeModels(void);

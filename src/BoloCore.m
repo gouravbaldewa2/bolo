@@ -46,6 +46,7 @@
         _claudeModel = @"sonnet";
         _aiEngine = @"claude";
         _codexPath = @"";
+        _codexModel = @"";
         _ollamaURL = @"http://localhost:11434";
         _ollamaModel = @"";
         _notesFolder = @"~/Documents/Bolo Notes";
@@ -88,7 +89,7 @@ static NSArray<NSString *> *ConfigKeys(void) {
              @"meetingLanguage", @"whisperCli", @"model", @"threads", @"dictionary", @"replacements",
              @"sounds", @"meetingDetection", @"meetingAskAfterSec", @"meetingCardTimeoutSec",
              @"meetingEndGraceSec", @"meetingMaxHours", @"meetingEndAction", @"autoStartNotes", @"openNotesWhenReady", @"meetingShortcut", @"hideFromScreenShare", @"neverAskApps", @"summarizeWithClaude",
-             @"claudePath", @"claudeModel", @"aiEngine", @"codexPath", @"ollamaURL", @"ollamaModel", @"notesFolder", @"transforms", @"transformModel", @"showFloatingBar", @"learnEdits", @"barEdge", @"barPosition", @"liveTranscription", @"whisperServer", @"liveIdleMinutes", @"coachModel", @"autoCoach", @"gymPath", @"gymRecommended", @"gymUnlocked", @"gymUnlockChoice", @"gymUnlockSince", @"dailyGoalXP", @"gymReminder", @"gymReminderTime", @"contextOnlyWords", @"screenContext", @"userName", @"userRole", @"userGoals", @"onboarded", @"analytics", @"analyticsId"];
+             @"claudePath", @"claudeModel", @"aiEngine", @"codexPath", @"codexModel", @"ollamaURL", @"ollamaModel", @"notesFolder", @"transforms", @"transformModel", @"showFloatingBar", @"learnEdits", @"barEdge", @"barPosition", @"liveTranscription", @"whisperServer", @"liveIdleMinutes", @"coachModel", @"autoCoach", @"gymPath", @"gymRecommended", @"gymUnlocked", @"gymUnlockChoice", @"gymUnlockSince", @"dailyGoalXP", @"gymReminder", @"gymReminderTime", @"contextOnlyWords", @"screenContext", @"userName", @"userRole", @"userGoals", @"onboarded", @"analytics", @"analyticsId"];
 }
 
 + (instancetype)load {
@@ -1019,6 +1020,15 @@ NSArray<NSString *> *BoloOllamaModels(BoloConfig *cfg) {
     return names;
 }
 
+NSArray<NSString *> *BoloCodexModels(void) {
+    NSString *toml = [NSString stringWithContentsOfFile:[NSHomeDirectory() stringByAppendingPathComponent:@".codex/config.toml"] encoding:NSUTF8StringEncoding error:nil];
+    NSMutableOrderedSet *names = [NSMutableOrderedSet orderedSet];
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"(?m)^\\s*model\\s*=\\s*\"([^\"]+)\"" options:0 error:nil];
+    for (NSTextCheckingResult *r in [re matchesInString:toml ?: @"" options:0 range:NSMakeRange(0, toml.length)])
+        [names addObject:[toml substringWithRange:[r rangeAtIndex:1]]];
+    return names.array;
+}
+
 static NSString *OllamaModel(BoloConfig *cfg) {
     if (cfg.ollamaModel.length) return cfg.ollamaModel;
     return BoloOllamaModels(cfg).firstObject;
@@ -1032,7 +1042,8 @@ NSString *BoloAIEngineProblem(BoloConfig *cfg) {
         NSDictionary *tags = OllamaRequest(cfg, @"/api/tags", nil, 2, &err);
         if (!tags) return err;
         if (![tags[@"models"] isKindOfClass:[NSArray class]] || ![tags[@"models"] count])
-            return @"Ollama has no models yet. In Terminal, run: ollama pull llama3.2";
+            return [NSString stringWithFormat:@"Ollama has no models yet. In Terminal, run: ollama pull %@",
+                    BoloOllamaSuggestedModel((double)NSProcessInfo.processInfo.physicalMemory / 1073741824.0)];
         return nil;
     }
     return [[NSFileManager defaultManager] isExecutableFileAtPath:[cfg expand:cfg.claudePath]] ? nil
@@ -1045,7 +1056,9 @@ static NSString *AskCodex(BoloConfig *cfg, NSString *prompt, NSString *input, do
     // Read-only sandbox, no git repo needed; the transcript is piped in as context and only the
     // final answer is written to a file, so tool chatter on stdout never leaks into notes.
     NSString *outFile = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"bolo-codex-%@.txt", [NSUUID UUID].UUIDString]];
-    NSArray *args = @[@"exec", @"--skip-git-repo-check", @"--sandbox", @"read-only", @"-o", outFile, prompt];
+    NSMutableArray *args = [@[@"exec", @"--skip-git-repo-check", @"--sandbox", @"read-only", @"-o", outFile] mutableCopy];
+    if (cfg.codexModel.length) [args addObjectsFromArray:@[@"-m", cfg.codexModel]];
+    [args addObject:prompt];
     NSString *out = nil, *err = nil;
     int code = BoloRun(codex, args, input, NSTemporaryDirectory(), timeout, &out, &err);
     NSString *result = [NSString stringWithContentsOfFile:outFile encoding:NSUTF8StringEncoding error:nil];
@@ -1062,13 +1075,36 @@ static NSString *AskCodex(BoloConfig *cfg, NSString *prompt, NSString *input, do
     return result;
 }
 
+NSInteger BoloOllamaContextSize(NSUInteger characters) {
+    // Ollama's default window is a few thousand tokens and it drops the start of anything longer without saying so,
+    // so a long meeting would be summarised from its last few minutes. Roughly 3 characters a token for mixed
+    // Hindi and English, plus room for the reply, rounded up to a 4k step.
+    NSInteger tokens = (NSInteger)(characters / 3) + 3000;
+    NSInteger size = ((tokens + 4095) / 4096) * 4096;
+    return MAX(8192, MIN(size, 65536));
+}
+
+NSString *BoloOllamaSuggestedModel(double memoryGB) { return memoryGB < 15 ? @"llama3.2:3b" : @"qwen2.5:7b"; }
+
 static NSString *AskOllama(BoloConfig *cfg, NSString *prompt, NSString *input, double timeout, NSString **errorOut) {
     NSString *model = OllamaModel(cfg);
     if (!model) { if (errorOut) *errorOut = BoloAIEngineProblem(cfg) ?: @"Ollama has no models yet."; return nil; }
-    NSDictionary *body = @{@"model": model, @"stream": @NO, @"options": @{@"temperature": @0.3},
-                           @"messages": @[@{@"role": @"system", @"content": prompt}, @{@"role": @"user", @"content": input ?: @""}]};
+    NSInteger ctx = BoloOllamaContextSize(prompt.length + input.length);
+    NSMutableDictionary *body = [@{@"model": model, @"stream": @NO, @"options": @{@"temperature": @0.3, @"num_ctx": @(ctx)},
+                                   @"messages": @[@{@"role": @"system", @"content": prompt}, @{@"role": @"user", @"content": input ?: @""}]} mutableCopy];
+    // Small local models often wrap JSON in chatter; Ollama's JSON mode makes them reply with the object alone.
+    BOOL wantsJSON = [prompt rangeOfString:@"JSON object only"].location != NSNotFound;
+    if (wantsJSON) body[@"format"] = @"json";
+    // Local models are slower than the cloud ones, and the first call also loads the model into memory.
+    timeout *= 3;
     NSDictionary *json = OllamaRequest(cfg, @"/api/chat", body, timeout, errorOut);
     NSString *text = [json[@"message"] isKindOfClass:[NSDictionary class]] ? json[@"message"][@"content"] : nil;
+    if (wantsJSON && json && (![text isKindOfClass:[NSString class]] || [text rangeOfString:@"{"].location == NSNotFound)) {
+        // Some models answer JSON mode with an empty object or nothing; ask once more the ordinary way.
+        [body removeObjectForKey:@"format"];
+        json = OllamaRequest(cfg, @"/api/chat", body, timeout, errorOut);
+        text = [json[@"message"] isKindOfClass:[NSDictionary class]] ? json[@"message"][@"content"] : nil;
+    }
     if (![text isKindOfClass:[NSString class]] || !text.length) {
         if (errorOut && json) *errorOut = @"Ollama sent back an empty answer.";
         return nil;
@@ -1547,6 +1583,7 @@ NSArray<NSDictionary *> *BoloVoiceSplitDownloads(void) {
     NSArray<NSDictionary *> *_todo;
     NSUInteger _index;
     double _total, _finished;
+    @public BOOL _voiceSplit;   // check the speech library is complete at the end
     NSURLSession *_session;
     void (^_progress)(double);
     void (^_done)(NSString *);
@@ -1586,7 +1623,7 @@ static NSMutableSet *gVoiceSplitInstallers;   // keeps each install alive until 
 
 - (void)finish:(NSString *)error {
     [_session finishTasksAndInvalidate];
-    if (!error && !BoloVoiceSplitInstalledIn(_dir)) error = @"The files downloaded but something is missing. Try again.";
+    if (!error && _voiceSplit && !BoloVoiceSplitInstalledIn(_dir)) error = @"The files downloaded but something is missing. Try again.";
     if (!error) [self report:_total];
     void (^d)(NSString *) = _done;
     dispatch_async(dispatch_get_main_queue(), ^{ d(error); });
@@ -1632,7 +1669,193 @@ static NSMutableSet *gVoiceSplitInstallers;   // keeps each install alive until 
 @end
 
 void BoloInstallVoiceSplit(NSString *dir, NSArray<NSDictionary *> *downloads, void (^progress)(double), void (^done)(NSString *)) {
-    [[[BoloVoiceSplitInstaller alloc] initWithDir:dir ?: VoiceSplitDir() downloads:downloads ?: BoloVoiceSplitDownloads() progress:progress done:done] start];
+    BoloVoiceSplitInstaller *i = [[BoloVoiceSplitInstaller alloc] initWithDir:dir ?: VoiceSplitDir() downloads:downloads ?: BoloVoiceSplitDownloads() progress:progress done:done];
+    i->_voiceSplit = YES;
+    [i start];
+}
+
+void BoloDownloadFiles(NSString *dir, NSArray<NSDictionary *> *downloads, void (^progress)(double), void (^done)(NSString *)) {
+    [[[BoloVoiceSplitInstaller alloc] initWithDir:dir downloads:downloads progress:progress done:done] start];
+}
+
+#pragma mark - Guided setup
+
+NSString *BoloFindTool(NSString *name, NSArray<NSString *> *places) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *p in places) {
+        NSString *full = [p stringByExpandingTildeInPath];
+        if ([fm isExecutableFileAtPath:full]) return full;
+    }
+    // A login shell reads ~/.zprofile, so it sees what Homebrew's and npm's installers added to PATH.
+    NSString *out = nil;
+    int code = BoloRun(@"/bin/zsh", @[@"-lc", [NSString stringWithFormat:@"command -v %@", name]], nil, nil, 5, &out, nil);
+    NSString *path = [out stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    return code == 0 && [path hasPrefix:@"/"] && [fm isExecutableFileAtPath:path] ? path : nil;
+}
+
+NSString *BoloFindWhisper(BoloConfig *cfg) {
+    return BoloFindTool(@"whisper-cli", @[cfg.whisperCli ?: @"", @"/opt/homebrew/bin/whisper-cli", @"/usr/local/bin/whisper-cli", @"~/.local/bin/whisper-cli"]);
+}
+
+NSDictionary *BoloSpeechModelDownload(void) {
+    return @{@"url": @"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
+             @"bytes": @574041195, @"unpack": @NO, @"makes": @"ggml-large-v3-turbo-q5_0.bin"};
+}
+
+static NSString *Tilde(NSString *path) { return [path stringByAbbreviatingWithTildeInPath]; }
+
+// Quotes a path for pasting into Terminal, leaving a leading ~ outside the quotes so it still expands.
+static NSString *ShellPath(NSString *path) {
+    NSString *p = Tilde(path);
+    if ([p rangeOfString:@" "].location == NSNotFound) return p;
+    if ([p hasPrefix:@"~/"]) return [@"~/" stringByAppendingFormat:@"\"%@\"", [p substringFromIndex:2]];
+    return [NSString stringWithFormat:@"\"%@\"", p];
+}
+
+NSDictionary *BoloSetupFacts(BoloConfig *cfg) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableDictionary *f = [NSMutableDictionary dictionary];
+    f[@"clt"] = @(BoloRun(@"/usr/bin/xcode-select", @[@"-p"], nil, nil, 5, nil, nil) == 0);
+    f[@"brew"] = BoloFindTool(@"brew", @[@"/opt/homebrew/bin/brew", @"/usr/local/bin/brew"]) ?: @"";
+    f[@"whisper"] = BoloFindWhisper(cfg) ?: @"";
+    NSString *model = [cfg expand:cfg.model];
+    NSDictionary *attrs = [fm attributesOfItemAtPath:model error:nil];
+    // A half-finished download leaves a smaller file behind; the real model is well over 100 MB.
+    f[@"model"] = @([attrs[NSFileSize] longLongValue] > 100000000);
+    f[@"modelPath"] = model;
+    f[@"claude"] = BoloFindTool(@"claude", @[[cfg expand:cfg.claudePath], @"~/.local/bin/claude", @"/opt/homebrew/bin/claude"]) ?: @"";
+    NSString *npm = BoloFindTool(@"npm", @[@"/opt/homebrew/bin/npm", @"/usr/local/bin/npm"]) ?: @"";
+    f[@"npm"] = npm;
+    if (npm.length) {
+        NSString *prefix = nil;
+        BoloRun(npm, @[@"prefix", @"-g"], nil, nil, 10, &prefix, nil);
+        prefix = [prefix stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        // npm installs into <prefix>/lib/node_modules; if that isn't ours to write, "npm install -g" fails with EACCES.
+        NSString *lib = [prefix stringByAppendingPathComponent:@"lib"];
+        f[@"npmWritable"] = @(prefix.length && [fm isWritableFileAtPath:([fm fileExistsAtPath:lib] ? lib : prefix)]);
+        if (prefix.length) f[@"npmBin"] = [prefix stringByAppendingPathComponent:@"bin"];
+    }
+    NSString *codex = FindCodex(cfg);
+    if (!codex && [f[@"npmBin"] length] && [fm isExecutableFileAtPath:[f[@"npmBin"] stringByAppendingPathComponent:@"codex"]])
+        codex = [f[@"npmBin"] stringByAppendingPathComponent:@"codex"];
+    f[@"codex"] = codex ?: BoloFindTool(@"codex", nil) ?: @"";
+    f[@"ollamaApp"] = @([fm fileExistsAtPath:@"/Applications/Ollama.app"] || [fm fileExistsAtPath:[@"~/Applications/Ollama.app" stringByExpandingTildeInPath]]);
+    f[@"ollama"] = BoloFindTool(@"ollama", @[@"/usr/local/bin/ollama", @"/opt/homebrew/bin/ollama", @"/Applications/Ollama.app/Contents/Resources/ollama"]) ?: @"";
+    NSDictionary *tags = OllamaRequest(cfg, @"/api/tags", nil, 1.5, nil);
+    f[@"ollamaRunning"] = @(tags != nil);
+    f[@"ollamaModels"] = @([tags[@"models"] isKindOfClass:[NSArray class]] ? [tags[@"models"] count] : 0);
+    f[@"memoryGB"] = @((double)NSProcessInfo.processInfo.physicalMemory / 1073741824.0);
+    return f;
+}
+
+static NSDictionary *SetupItem(NSString *ident, NSString *title, NSString *detail, BOOL done, NSString *command) {
+    NSMutableDictionary *d = [@{@"id": ident, @"title": title, @"detail": detail ?: @"", @"done": @(done)} mutableCopy];
+    if (command.length) d[@"command"] = command;
+    return d;
+}
+
+static void AddHomebrew(NSMutableArray *items, NSDictionary *f, NSString *why) {
+    if ([f[@"brew"] length]) return;
+    [items addObject:SetupItem(@"clt", @"Install Apple's developer tools",
+        @"Homebrew needs these. A window pops up: click Install, agree, and wait until it says the software was installed. "
+        @"It can take 5 to 20 minutes.", [f[@"clt"] boolValue], @"xcode-select --install")];
+    [items addObject:SetupItem(@"brew", @"Install Homebrew",
+        [NSString stringWithFormat:@"Homebrew is a free, widely used installer for Mac tools. %@ It asks for your Mac password: "
+         @"type it and press Return (nothing shows while you type, that's normal), then press Return again when it asks. "
+         @"Ignore the \u201cNext steps\u201d it prints at the end; Bolo's commands don't need them.", why],
+        NO, @"/bin/bash -c \"$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\"")];
+}
+
+static NSString *Brew(NSDictionary *f) { return [f[@"brew"] length] ? f[@"brew"] : @"/opt/homebrew/bin/brew"; }
+
+NSArray<NSDictionary *> *BoloSetupSteps(NSString *kind, NSString *engine, NSDictionary *f) {
+    NSMutableArray *items = [NSMutableArray array];
+    if ([kind isEqualToString:@"speech"]) {
+        if (![f[@"whisper"] length]) {
+            AddHomebrew(items, f, @"Bolo uses it to install its speech engine.");
+            [items addObject:SetupItem(@"whisper", @"Install the speech engine (whisper.cpp)",
+                @"This turns your voice into text, on this Mac. It takes a minute or two.", NO,
+                [NSString stringWithFormat:@"%@ install whisper-cpp", Brew(f)])];
+        } else {
+            [items addObject:SetupItem(@"whisper", @"Speech engine (whisper.cpp) is installed", Tilde(f[@"whisper"]), YES, nil)];
+        }
+        NSString *path = f[@"modelPath"] ?: @"~/models/whisper-ggml/ggml-large-v3-turbo-q5_0.bin";
+        NSDictionary *dl = BoloSpeechModelDownload();
+        NSMutableDictionary *model = [SetupItem(@"model", [f[@"model"] boolValue] ? @"Speech model is downloaded" : @"Download the speech model",
+            [f[@"model"] boolValue] ? Tilde(path)
+            : [NSString stringWithFormat:@"The file that knows how speech sounds, about %.0f MB. Click Download and Bolo fetches it, "
+               @"or paste the command into Terminal instead.", [dl[@"bytes"] doubleValue] / 1e6],
+            [f[@"model"] boolValue],
+            [NSString stringWithFormat:@"mkdir -p %@ && curl -L --progress-bar -o %@ %@",
+             ShellPath([path stringByDeletingLastPathComponent]), ShellPath(path), dl[@"url"]]) mutableCopy];
+        model[@"button"] = @"download-model"; model[@"buttonTitle"] = @"Download";
+        [items addObject:model];
+    } else if ([engine isEqualToString:@"claude"]) {
+        NSString *claude = [f[@"claude"] length] ? f[@"claude"] : @"~/.local/bin/claude";
+        [items addObject:SetupItem(@"claude", [f[@"claude"] length] ? @"Claude Code is installed" : @"Install Claude Code",
+            [f[@"claude"] length] ? Tilde(f[@"claude"]) : @"Claude, in Terminal. It needs a paid Claude plan (Pro or Max).",
+            [f[@"claude"] length] > 0, @"curl -fsSL https://claude.ai/install.sh | bash")];
+        NSMutableDictionary *sign = [SetupItem(@"signin", @"Sign in to Claude Code",
+            @"Paste this, press Return and follow the sign-in in your browser. When Claude Code is ready, type /exit and press Return. "
+            @"Then click Test so Bolo can check it works.", [f[@"tested"] boolValue], Tilde(claude)) mutableCopy];
+        sign[@"button"] = @"test"; sign[@"buttonTitle"] = @"Test";
+        [items addObject:sign];
+    } else if ([engine isEqualToString:@"codex"]) {
+        if (![f[@"codex"] length]) {
+            if (![f[@"npm"] length]) {
+                AddHomebrew(items, f, @"Bolo uses it to install Node, which Codex needs.");
+                [items addObject:SetupItem(@"node", @"Install Node", @"Codex is installed with npm, which comes with Node.", NO,
+                    [NSString stringWithFormat:@"%@ install node", Brew(f)])];
+            }
+            NSString *npm = [f[@"npm"] length] ? f[@"npm"] : @"/opt/homebrew/bin/npm";
+            BOOL writable = ![f[@"npm"] length] || [f[@"npmWritable"] boolValue];
+            [items addObject:SetupItem(@"codex", @"Install Codex",
+                writable ? @"OpenAI's Codex, in Terminal. It needs a ChatGPT plan that includes Codex."
+                         : @"OpenAI's Codex, in Terminal. npm can't write to its usual folder on this Mac, so this puts Codex in your home folder instead.",
+                NO, writable ? [NSString stringWithFormat:@"%@ install -g @openai/codex", npm]
+                             : [NSString stringWithFormat:@"mkdir -p ~/.npm-global && %@ config set prefix ~/.npm-global && %@ install -g @openai/codex", npm, npm])];
+        } else {
+            [items addObject:SetupItem(@"codex", @"Codex is installed", Tilde(f[@"codex"]), YES, nil)];
+        }
+        NSString *codex = [f[@"codex"] length] ? f[@"codex"] : [f[@"npmBin"] length] ? [f[@"npmBin"] stringByAppendingPathComponent:@"codex"] : @"codex";
+        NSMutableDictionary *sign = [SetupItem(@"signin", @"Sign in to Codex",
+            @"Paste this, press Return and sign in with your ChatGPT account in the browser. Then click Test so Bolo can check it works.",
+            [f[@"tested"] boolValue], [Tilde(codex) stringByAppendingString:@" login"]) mutableCopy];
+        sign[@"button"] = @"test"; sign[@"buttonTitle"] = @"Test";
+        [items addObject:sign];
+    } else if ([engine isEqualToString:@"ollama"]) {
+        BOOL app = [f[@"ollamaApp"] boolValue] || [f[@"ollama"] length];
+        NSMutableDictionary *get = [SetupItem(@"ollama-app", app ? @"Ollama is installed" : @"Install Ollama",
+            app ? @"" : @"Ollama runs AI models on this Mac, so transcripts never leave it. Download it, open the file, drag Ollama into "
+                        @"Applications, then open it once.", app, nil) mutableCopy];
+        if (!app) { get[@"button"] = @"open-ollama"; get[@"buttonTitle"] = @"Open download page"; }
+        [items addObject:get];
+        [items addObject:SetupItem(@"ollama-run", [f[@"ollamaRunning"] boolValue] ? @"Ollama is running" : @"Start Ollama",
+            [f[@"ollamaRunning"] boolValue] ? @"" : @"Ollama has to be open for Bolo to use it. It sits in the menu bar.",
+            [f[@"ollamaRunning"] boolValue], @"open -a Ollama")];
+        BOOL small = [f[@"memoryGB"] doubleValue] < 15;
+        NSString *ollama = [f[@"ollama"] length] ? Tilde(f[@"ollama"]) : @"ollama";
+        [items addObject:SetupItem(@"ollama-model", [f[@"ollamaModels"] integerValue] ? @"A model is downloaded" : @"Download a model",
+            [f[@"ollamaModels"] integerValue] ? @""
+            : small ? @"This Mac has 8 GB of memory or less, so this picks a small model that runs alongside the speech engine. "
+                      @"It's a few GB. Small models write simpler notes than Claude or Codex."
+                    : @"A mid-sized model that writes decent notes. It's a few GB, so give it a few minutes.",
+            [f[@"ollamaModels"] integerValue] > 0,
+            [NSString stringWithFormat:@"%@ pull %@", ollama, BoloOllamaSuggestedModel([f[@"memoryGB"] doubleValue])])];
+        NSMutableDictionary *test = [SetupItem(@"signin", @"Check it works", @"Click Test to send Ollama a one-line question.",
+            [f[@"tested"] boolValue], nil) mutableCopy];
+        test[@"button"] = @"test"; test[@"buttonTitle"] = @"Test";
+        [items addObject:test];
+    }
+    return items;
+}
+
+NSString *BoloTestAIEngine(BoloConfig *cfg) {
+    NSString *problem = BoloAIEngineProblem(cfg);
+    if (problem) return problem;
+    NSString *err = nil;
+    NSString *reply = AskClaude(cfg, @"haiku", @"Reply with the single word: ready", @"ready?", 120, &err);
+    return reply.length ? nil : (err.length ? err : @"No answer came back.");
 }
 
 NSArray<NSDictionary *> *BoloParseVoiceTurns(NSString *output) {

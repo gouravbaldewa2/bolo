@@ -874,6 +874,14 @@ static CGEventRef TapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRe
     gApp = self;
     _cfg = [BoloConfig load];
     BoloHideFromCapture = _cfg.hideFromScreenShare;
+    if (![[NSFileManager defaultManager] isExecutableFileAtPath:[_cfg expand:_cfg.whisperCli]]) {
+        // whisper.cpp may be installed somewhere other than Homebrew's folder (built by hand into ~/.local/bin, say).
+        BoloConfig *cfg = _cfg;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            NSString *found = BoloFindWhisper(cfg);
+            if (found) dispatch_async(dispatch_get_main_queue(), ^{ cfg.whisperCli = found; [cfg save]; });
+        });
+    }
     [BoloWhisperServer stopLeftoverServer];
     _hud = [HUD new];
     _firstSeen = [NSMutableDictionary dictionary];
@@ -2048,6 +2056,18 @@ static NSString *PathName(NSString *pid) {
     [_cfg save];
 }
 
+- (NSDictionary *)hubSetupFacts { return BoloSetupFacts(_cfg); }
+- (BOOL)hubSpeechReady {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    return [fm isExecutableFileAtPath:[_cfg expand:_cfg.whisperCli]] && [fm fileExistsAtPath:[_cfg expand:_cfg.model]];
+}
+- (void)hubTestAIEngine:(void (^)(NSString *))done {
+    BoloConfig *cfg = _cfg;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *err = BoloTestAIEngine(cfg);
+        dispatch_async(dispatch_get_main_queue(), ^{ done(err); });
+    });
+}
 - (NSDictionary *)hubSettings {
     NSString *h = [_cfg.hotkey.lowercaseString stringByReplacingOccurrencesOfString:@" " withString:@""] ?: @"r";
     return @{@"hotkey": h, @"language": _cfg.language ?: @"auto", @"goal": @((NSInteger)_cfg.dailyGoalXP),
@@ -2058,6 +2078,7 @@ static NSString *PathName(NSString *pid) {
              @"aiEngine": _cfg.aiEngine ?: @"claude", @"aiProblem": BoloAIEngineProblem(_cfg) ?: @"",
              @"ollamaModel": _cfg.ollamaModel ?: @"",
              @"ollamaModels": [_cfg.aiEngine isEqualToString:@"ollama"] ? BoloOllamaModels(_cfg) : @[],
+             @"codexModel": _cfg.codexModel ?: @"", @"codexModels": BoloCodexModels(),
              @"userName": _cfg.userName ?: @"", @"userRole": _cfg.userRole ?: @"", @"userGoals": _cfg.userGoals ?: @"",
              @"onboarded": @(_cfg.onboarded), @"analytics": @(_cfg.analytics),
              @"autoStart": @(_cfg.autoStartNotes), @"endAction": _cfg.meetingEndAction ?: @"ask",
@@ -2088,6 +2109,11 @@ static NSString *PathName(NSString *pid) {
         _cfg.aiEngine = str; [_cfg save];
     } else if ([key isEqualToString:@"ollamaModel"]) {
         _cfg.ollamaModel = str; [_cfg save];
+    } else if ([key isEqualToString:@"codexModel"]) {
+        _cfg.codexModel = str; [_cfg save];
+    } else if ([key isEqualToString:@"whisperCli"] && [[NSFileManager defaultManager] isExecutableFileAtPath:str]) {
+        _cfg.whisperCli = str; [_cfg save];
+        [_server stop]; _server = nil;
     } else if ([key isEqualToString:@"coachModel"] && str.length) {
         [self hubSetCoachModel:str];
     } else if ([key isEqualToString:@"summaryModel"] && str.length) {
@@ -2891,13 +2917,22 @@ static void RenderPill(PillView *v, NSString *path, NSColor *bg) {
              @"coachModel": @"sonnet", @"summaryModel": @"sonnet", @"detect": @YES, @"learn": @YES, @"autoCoach": @YES,
              @"screenContext": @YES, @"sounds": @YES, @"floatingBar": @YES,
              @"aiEngine": getenv("BOLO_ENGINE") ? @(getenv("BOLO_ENGINE")) : @"claude", @"aiProblem": @"",
-             @"ollamaModel": @"", @"ollamaModels": @[@"llama3.2:3b", @"qwen2.5:7b"],
+             @"ollamaModel": @"", @"ollamaModels": @[@"llama3.2:3b", @"qwen2.5:7b"], @"codexModel": @"", @"codexModels": @[@"gpt-5-codex"],
              @"userName": getenv("BOLO_SETUP_PREVIEW") ? @"" : @"Asha", @"userRole": getenv("BOLO_SETUP_PREVIEW") ? @"" : @"Freelancer",
              @"userGoals": @"", @"onboarded": @YES, @"analytics": @YES,
              @"autoStart": @NO, @"endAction": @"ask", @"maxHours": @2, @"openNotes": @NO, @"notesShortcut": @"opt+m",
              @"hideCapture": @NO, @"neverAsk": @[@"WhatsApp", @"FaceTime"], @"notesFolder": @"~/Documents/Bolo Notes"};
 }
 - (void)hubSetSetting:(NSString *)key value:(id)value {}
+- (NSDictionary *)hubSetupFacts {
+    // A bare Mac, or one with Homebrew, so the setup previews show the checklists part-way through.
+    BOOL brew = getenv("BOLO_SETUP_BREW") != NULL;
+    return @{@"clt": @(brew), @"brew": brew ? @"/opt/homebrew/bin/brew" : @"", @"whisper": @"", @"model": @NO,
+             @"modelPath": [@"~/models/whisper-ggml/ggml-large-v3-turbo-q5_0.bin" stringByExpandingTildeInPath],
+             @"claude": @"", @"npm": @"", @"codex": @"", @"ollamaApp": @NO, @"ollama": @"", @"ollamaRunning": @NO, @"ollamaModels": @0, @"memoryGB": @8};
+}
+- (BOOL)hubSpeechReady { return NO; }
+- (void)hubTestAIEngine:(void (^)(NSString *))done { done(nil); }
 - (NSString *)hubDeleteDictationAt:(NSDate *)time text:(NSString *)text { return nil; }
 - (NSString *)hubTrashMeetingInDir:(NSString *)dir { return nil; }
 - (void)hubTranscribeMeetingInDir:(NSString *)dir {}
@@ -2993,7 +3028,7 @@ int main(int argc, const char *argv[]) {
         SaveView([hub notetakerPreviewTab:0 question:@"What did we decide about enterprise pricing?" answer:ans], @"build/pill-preview/notes-ask.png");
         SaveView([hub notetakerPreviewTab:0 question:nil answer:nil], @"build/pill-preview/notes-summary.png");
         SaveView([hub notetakerPreviewTab:3 question:nil answer:nil], @"build/pill-preview/notes-mine.png");
-        for (NSString *edge in @[@"left", @"right"]) {
+        for (NSString *edge in @[@"left", @"right", @"bottom"]) {
             PreviewActions *pe = [PreviewActions new];
             pe.edge = edge;
             FloatingBar *eb = [[FloatingBar alloc] initWithActions:pe];
@@ -3074,7 +3109,7 @@ int main(int argc, const char *argv[]) {
             SaveView([eh contentViewForPreviewOnPage:6], [NSString stringWithFormat:@"%@/empty-dictation-%@.png", dir, mode]);
             SaveView([ch settingsPreview], [NSString stringWithFormat:@"%@/settings-%@.png", dir, mode]);
             if (getenv("BOLO_SETUP_PREVIEW"))
-                for (NSInteger st = 0; st < 3; st++)
+                for (NSInteger st = 0; st < 5; st++)
                     SaveView([SetupWindow previewWithActions:pa step:st], [NSString stringWithFormat:@"%@/setup-%ld-%@.png", dir, (long)st, mode]);
         }
         NSApp.appearance = nil;

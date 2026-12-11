@@ -925,6 +925,30 @@ static NSString *DayTitle(NSDate *day) {
 - (void)fire { if (self.handler) self.handler(self); }
 @end
 
+// The summary and coaching menus list what the chosen AI engine can use: Claude's models for Claude Code,
+// Codex's default plus any model in Codex's settings, or the models Ollama has installed.
+static void FillEngineModels(NSPopUpButton *p, NSDictionary *st, NSString *claudeCurrent) {
+    [p removeAllItems];
+    NSString *engine = [st[@"aiEngine"] length] ? st[@"aiEngine"] : @"claude", *current;
+    NSMutableArray<NSArray *> *items = [NSMutableArray array];
+    if ([engine isEqualToString:@"codex"]) {
+        [items addObject:@[@"", @"Codex default"]];
+        NSMutableOrderedSet *names = [NSMutableOrderedSet orderedSetWithArray:st[@"codexModels"] ?: @[]];
+        if ([st[@"codexModel"] length]) [names addObject:st[@"codexModel"]];
+        for (NSString *n in names) [items addObject:@[n, n]];
+        current = st[@"codexModel"] ?: @"";
+    } else if ([engine isEqualToString:@"ollama"]) {
+        [items addObject:@[@"", @"First installed model"]];
+        for (NSString *n in st[@"ollamaModels"] ?: @[]) [items addObject:@[n, n]];
+        current = st[@"ollamaModel"] ?: @"";
+    } else {
+        [items addObjectsFromArray:BoloClaudeModels()];
+        current = claudeCurrent ?: @"";
+    }
+    for (NSArray *m in items) { [p addItemWithTitle:m[1]]; p.lastItem.representedObject = m[0]; }
+    for (NSMenuItem *i in p.itemArray) if ([i.representedObject isEqualToString:current]) [p selectItem:i];
+}
+
 static NSString *MeetingLength(double seconds) {
     NSInteger m = (NSInteger)llround(seconds / 60);
     if (m < 1) return @"under a minute";
@@ -1066,7 +1090,6 @@ static FlippedView *RoleTag(NSString *type) {
         _modelLabel = Text(@"Summaries by", Sans(13, NSFontWeightRegular), Muted());
         _model = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
         _model.font = Sans(12.5, NSFontWeightRegular);
-        for (NSArray *m in BoloClaudeModels()) { [_model addItemWithTitle:m[1]]; _model.lastItem.representedObject = m[0]; }
         _model.target = self; _model.action = @selector(modelPicked);
 
         _bannerBox = [FlippedView new];
@@ -1198,7 +1221,12 @@ static FlippedView *RoleTag(NSString *type) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 400 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ [self reload]; });
 }
 - (void)askToggled { [_actions hubSetMeetingDetection:_ask.state == NSControlStateValueOn]; }
-- (void)modelPicked { [_actions hubSetSummaryModel:_model.selectedItem.representedObject]; }
+- (void)modelPicked {
+    NSString *engine = [_actions hubSettings][@"aiEngine"] ?: @"claude", *v = _model.selectedItem.representedObject ?: @"";
+    if ([engine isEqualToString:@"codex"]) [_actions hubSetSetting:@"codexModel" value:v];
+    else if ([engine isEqualToString:@"ollama"]) [_actions hubSetSetting:@"ollamaModel" value:v];
+    else [_actions hubSetSummaryModel:v];
+}
 - (void)tabChanged { [self loadContent]; [self setFrameSize:self.frame.size]; }
 
 - (NSDictionary *)current { return _meetings.count ? _meetings[(NSUInteger)_selected] : nil; }
@@ -1211,7 +1239,7 @@ static FlippedView *RoleTag(NSString *type) {
     _start.title = running ? @"Stop notes" : @"Start notes now";
     _phone.hidden = running;
     _ask.state = [_actions hubMeetingDetection] ? NSControlStateValueOn : NSControlStateValueOff;
-    for (NSMenuItem *i in _model.itemArray) if ([i.representedObject isEqualToString:[_actions hubSummaryModel]]) [_model selectItem:i];
+    FillEngineModels(_model, [_actions hubSettings], [_actions hubSummaryModel]);
     _bannerBox.hidden = !running;
     if (running) {
         NSDateFormatter *hm = [NSDateFormatter new]; hm.dateFormat = @"h:mm a";
@@ -3197,7 +3225,13 @@ static NSString *SkillLabel(NSString *key) {
 
 #pragma mark Actions
 
-- (void)modelPicked:(NSPopUpButton *)p { [_actions hubSetCoachModel:p.selectedItem.representedObject]; }
+- (void)modelPicked:(NSPopUpButton *)p {
+    NSString *engine = [_actions hubSettings][@"aiEngine"] ?: @"claude", *v = p.selectedItem.representedObject ?: @"";
+    // Codex and Ollama use one model for everything, so the coaching menu changes the same setting.
+    if ([engine isEqualToString:@"codex"]) [_actions hubSetSetting:@"codexModel" value:v];
+    else if ([engine isEqualToString:@"ollama"]) [_actions hubSetSetting:@"ollamaModel" value:v];
+    else [_actions hubSetCoachModel:v];
+}
 
 - (void)typePicked:(NSPopUpButton *)p {
     NSDictionary *m = [self current];
@@ -3288,8 +3322,7 @@ static CGFloat FieldHeight(NSTextField *t, CGFloat w) {
     [self put:Text(_tab == 0 ? @"You" : @"Coaching", Display(34), Ink()) in:_doc x:pad y:y w:300];
     NSPopUpButton *model = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
     model.font = Sans(12.5, NSFontWeightRegular);
-    for (NSArray *m in BoloClaudeModels()) { [model addItemWithTitle:m[1]]; model.lastItem.representedObject = m[0]; }
-    for (NSMenuItem *i in model.itemArray) if ([i.representedObject isEqualToString:[_actions hubCoachModel]]) [model selectItem:i];
+    FillEngineModels(model, [_actions hubSettings], [_actions hubCoachModel]);
     model.target = self; model.action = @selector(modelPicked:);
     model.frame = NSMakeRect(pad + w - 200, y + 10, 200, 28);
     [_doc addSubview:model];
@@ -6999,6 +7032,14 @@ static NSPopUpButton *SettingPopup(NSString *key, NSArray<NSArray *> *options, i
         for (NSString *m in st[@"ollamaModels"] ?: @[]) [local addObject:@[m, m]];
         [ai addObject:@[@"", @"Local model", @"The Ollama model that writes notes and coaching.", SettingPopup(@"ollamaModel", local, st[@"ollamaModel"] ?: @"", self)]];
     }
+    if ([engine isEqualToString:@"codex"]) {
+        NSMutableArray *cm = [NSMutableArray arrayWithObject:@[@"Codex default", @""]];
+        NSMutableOrderedSet *names = [NSMutableOrderedSet orderedSetWithArray:st[@"codexModels"] ?: @[]];
+        if ([st[@"codexModel"] length]) [names addObject:st[@"codexModel"]];
+        for (NSString *n in names) [cm addObject:@[n, n]];
+        [ai addObject:@[@"", @"Codex model", @"Codex's default, or a model named in Codex's own settings (~/.codex/config.toml).",
+                        SettingPopup(@"codexModel", cm, st[@"codexModel"] ?: @"", self)]];
+    }
     if ([engine isEqualToString:@"claude"]) {
         [ai addObject:@[@"", @"Summaries by", @"The Claude model that writes meeting notes.", SettingPopup(@"summaryModel", models, st[@"summaryModel"], self)]];
         [ai addObject:@[@"", @"Coaching by", @"The Claude model that coaches your meetings.", SettingPopup(@"coachModel", models, st[@"coachModel"], self)]];
@@ -7703,6 +7744,13 @@ static void DrawBarGlyph(NSString *g, NSRect tile, BOOL flipped, NSColor *c, dou
     if (self.round || self.plain) {
         NSColor *ink = [NSColor colorWithWhite:1 alpha:(_hovering || self.live ? 1 : 0.82) * a];
         DrawBarGlyph(self.glyph, b, self.isFlipped, self.live ? SaffronC(1) : ink, self.phase, self.live, scale);
+        if (self.key.length && !self.tile) {
+            // Transforms share one glyph, so the key that runs each one is printed in its corner.
+            NSAttributedString *k = [[NSAttributedString alloc] initWithString:self.key
+                attributes:@{NSFontAttributeName: Sans(9.5, NSFontWeightBold), NSForegroundColorAttributeName: [NSColor colorWithWhite:1 alpha:0.7 * a]}];
+            NSSize ks = k.size;
+            [k drawAtPoint:NSMakePoint(NSMaxX(b) - ks.width - 3, self.isFlipped ? NSMaxY(b) - ks.height - 1 : NSMinY(b) + 1)];
+        }
         if (self.live) {
             // Recording: a breathing dot at the corner with a ring going out from it.
             double t = fmod(self.phase, 1.4) / 1.4;
@@ -7738,6 +7786,7 @@ static void DrawBarGlyph(NSString *g, NSRect tile, BOOL flipped, NSColor *c, dou
 @interface BarTipView : NSView
 @property (nonatomic, copy) NSString *label, *shortcut;
 @property (nonatomic) BOOL notchLeft;   // the bar is to the left of the label
+@property (nonatomic) BOOL notchDown;   // the bar is below the label (bottom edge)
 - (NSSize)fitSize;
 @end
 @implementation BarTipView
@@ -7751,23 +7800,29 @@ static const CGFloat kNotch = 6;
     return w ? w - 4 + 12 : 0;
 }
 - (NSSize)fitSize {
-    return NSMakeSize(ceil([self.label ?: @"" sizeWithAttributes:[self labelAttrs]].width) + 36 + [self keysWidth] + kNotch, 40);
+    CGFloat w = ceil([self.label ?: @"" sizeWithAttributes:[self labelAttrs]].width) + 36 + [self keysWidth];
+    return self.notchDown ? NSMakeSize(w, 40 + kNotch) : NSMakeSize(w + kNotch, 40);
 }
 - (void)drawRect:(NSRect)r {
     NSRect b = NSInsetRect(self.bounds, 1, 1);
-    NSRect pill = self.notchLeft ? NSMakeRect(b.origin.x + kNotch, b.origin.y, b.size.width - kNotch, b.size.height)
+    NSRect pill = self.notchDown ? NSMakeRect(b.origin.x, b.origin.y + kNotch, b.size.width, b.size.height - kNotch)
+                : self.notchLeft ? NSMakeRect(b.origin.x + kNotch, b.origin.y, b.size.width - kNotch, b.size.height)
                                  : NSMakeRect(b.origin.x, b.origin.y, b.size.width - kNotch, b.size.height);
     NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:pill xRadius:12 yRadius:12];
     CGFloat my = NSMidY(pill);
     NSBezierPath *n = [NSBezierPath bezierPath];
-    if (self.notchLeft) { [n moveToPoint:NSMakePoint(NSMinX(pill) + 1, my - 6)]; [n lineToPoint:NSMakePoint(NSMinX(b), my)]; [n lineToPoint:NSMakePoint(NSMinX(pill) + 1, my + 6)]; }
+    if (self.notchDown) {
+        CGFloat mx = NSMidX(pill);
+        [n moveToPoint:NSMakePoint(mx - 6, NSMinY(pill) + 1)]; [n lineToPoint:NSMakePoint(mx, NSMinY(b))]; [n lineToPoint:NSMakePoint(mx + 6, NSMinY(pill) + 1)];
+    } else if (self.notchLeft) { [n moveToPoint:NSMakePoint(NSMinX(pill) + 1, my - 6)]; [n lineToPoint:NSMakePoint(NSMinX(b), my)]; [n lineToPoint:NSMakePoint(NSMinX(pill) + 1, my + 6)]; }
     else { [n moveToPoint:NSMakePoint(NSMaxX(pill) - 1, my - 6)]; [n lineToPoint:NSMakePoint(NSMaxX(b), my)]; [n lineToPoint:NSMakePoint(NSMaxX(pill) - 1, my + 6)]; }
     [n closePath];
     [p appendBezierPath:n];
     [[NSColor colorWithSRGBRed:0.059 green:0.106 blue:0.176 alpha:0.98] setFill];
     [p fill];
     // A thin coral edge on the side facing the bar ties the label to the button it belongs to.
-    NSRect edge = self.notchLeft ? NSMakeRect(NSMinX(pill) + 4, NSMinY(pill) + 10, 2, pill.size.height - 20)
+    NSRect edge = self.notchDown ? NSMakeRect(NSMidX(pill) - 10, NSMinY(pill) + 4, 20, 2)
+                : self.notchLeft ? NSMakeRect(NSMinX(pill) + 4, NSMinY(pill) + 10, 2, pill.size.height - 20)
                                  : NSMakeRect(NSMaxX(pill) - 6, NSMinY(pill) + 10, 2, pill.size.height - 20);
     [SaffronC(1) setFill];
     [[NSBezierPath bezierPathWithRoundedRect:edge xRadius:1 yRadius:1] fill];
@@ -7909,12 +7964,10 @@ static const CGFloat kCollapsedW = 58, kCollapsedH = 12, kExpandedH = 48, kDisc 
     return [edge isEqualToString:@"left"] || [edge isEqualToString:@"right"];
 }
 
-// On the side edges every button is a disc and the bar stands upright.
+// Every button is a disc, wherever the bar sits; names live in the label that slides out on hover.
 - (NSSize)itemSize:(NSView *)v upright:(BOOL)up {
     if (![v isKindOfClass:[BarChip class]]) return up ? NSMakeSize(22, 1) : NSMakeSize(1, 22);
-    BarChip *c = (BarChip *)v;
-    if (c.disc || up) return NSMakeSize(kDisc, kDisc);
-    return c.plain ? NSMakeSize(34, 34) : NSMakeSize([c fitWidth], 32);
+    return NSMakeSize(kDisc, kDisc);
 }
 
 - (CGFloat)expandedWidth {
@@ -8055,13 +8108,13 @@ static const CGFloat kCollapsedW = 58, kCollapsedH = 12, kExpandedH = 48, kDisc 
     CGFloat pos = 6;
     for (NSView *v in _items) {
         NSSize sz = [self itemSize:v upright:up];
-        if ([v isKindOfClass:[BarChip class]]) { ((BarChip *)v).round = up && !((BarChip *)v).disc; ((BarChip *)v).tile = NO; v.alphaValue = 1; }
+        if ([v isKindOfClass:[BarChip class]]) { ((BarChip *)v).round = !((BarChip *)v).disc; ((BarChip *)v).tile = NO; v.alphaValue = 1; }
         v.frame = up ? NSMakeRect(round((kExpandedH - sz.width) / 2), pos, sz.width, sz.height)
                      : NSMakeRect(pos, round((kExpandedH - sz.height) / 2), sz.width, sz.height);
         pos += (up ? sz.height : sz.width) + 6;
         v.hidden = !expanded;
-        // Upright, the slide-out label does the tooltip's job.
-        if ([v isKindOfClass:[BarChip class]] && up) v.toolTip = nil;
+        // The slide-out label does the tooltip's job.
+        if ([v isKindOfClass:[BarChip class]]) v.toolTip = nil;
         v.needsDisplay = YES;
     }
     if (!expanded) { [self hideTip]; _lens.opacity = 0; }
@@ -8141,7 +8194,7 @@ static const CGFloat kCollapsedW = 58, kCollapsedH = 12, kExpandedH = 48, kDisc 
     }
     if (_view.arc) { [self hideTip]; return; }   // on the fan each button wears its own label and lights its own edge
     [self glideLensTo:c];
-    if (![self side] || !c.label.length) { [self hideTip]; return; }
+    if (!c.label.length) { [self hideTip]; return; }
     if (!_tipPanel) {
         _tipPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 10, 40)
                                                styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
@@ -8166,11 +8219,12 @@ static const CGFloat kCollapsedW = 58, kCollapsedH = 12, kExpandedH = 48, kDisc 
         fade.type = kCATransitionFade; fade.duration = 0.12;
         [_tip.layer addAnimation:fade forKey:@"swap"];
     }
-    _tip.label = c.label; _tip.shortcut = c.shortcut; _tip.notchLeft = left;
+    BOOL bottom = ![self side];
+    _tip.label = c.label; _tip.shortcut = c.shortcut; _tip.notchLeft = left; _tip.notchDown = bottom;
     NSSize ts = [_tip fitSize];
     NSRect cr = [_panel convertRectToScreen:[c convertRect:c.bounds toView:nil]];
-    CGFloat y = round(NSMidY(cr) - ts.height / 2);
-    CGFloat x = left ? NSMaxX(_panel.frame) + 6 : NSMinX(_panel.frame) - 6 - ts.width;
+    CGFloat y = bottom ? NSMaxY(_panel.frame) + 6 : round(NSMidY(cr) - ts.height / 2);
+    CGFloat x = bottom ? round(NSMidX(cr) - ts.width / 2) : left ? NSMaxX(_panel.frame) + 6 : NSMinX(_panel.frame) - 6 - ts.width;
     NSRect to = NSMakeRect(x, y, ts.width, ts.height);
     _tip.needsDisplay = YES;
     if (showing) {
@@ -8182,8 +8236,9 @@ static const CGFloat kCollapsedW = 58, kCollapsedH = 12, kExpandedH = 48, kDisc 
         }];
         return;
     }
-    CGFloat from = left ? x - 12 : x + 12;   // slides out from the bar
-    [_tipPanel setFrame:NSMakeRect(from, y, ts.width, ts.height) display:YES];
+    // Slides out from the bar: up from the bottom edge, sideways from the side ones.
+    NSRect start = bottom ? NSMakeRect(x, y - 10, ts.width, ts.height) : NSMakeRect(left ? x - 12 : x + 12, y, ts.width, ts.height);
+    [_tipPanel setFrame:start display:YES];
     _tipPanel.alphaValue = 0;
     [_tipPanel orderFrontRegardless];
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *ctx) {
@@ -8314,6 +8369,19 @@ static const CGFloat kCollapsedW = 58, kCollapsedH = 12, kExpandedH = 48, kDisc 
     NSSize bs = _view.frame.size;
     FlippedView *box = [FlippedView new];
     box.fill = [NSColor colorWithCalibratedRed:0.86 green:0.87 blue:0.90 alpha:1];
+    if (![self side]) {
+        // Bottom edge: the label rises above the button.
+        tip.notchLeft = NO; tip.notchDown = YES;
+        ts = [tip fitSize];
+        box.frame = NSMakeRect(0, 0, MAX(bs.width, ts.width) + 60, bs.height + ts.height + 46);
+        [_view removeFromSuperview];
+        _view.frame = NSMakeRect(30, NSHeight(box.frame) - 20 - bs.height, bs.width, bs.height);
+        [box addSubview:_view];
+        CGFloat mx = 30 + NSMidX(c.frame);
+        tip.frame = NSMakeRect(MAX(4, round(mx - ts.width / 2)), NSMinY(_view.frame) - 6 - ts.height, ts.width, ts.height);
+        [box addSubview:tip];
+        return box;
+    }
     box.frame = NSMakeRect(0, 0, bs.width + 8 + ts.width + 40, bs.height + 40);
     [_view removeFromSuperview];
     _view.frame = NSMakeRect(left ? 20 : NSWidth(box.frame) - 20 - bs.width, 20, bs.width, bs.height);
@@ -8329,6 +8397,11 @@ static const CGFloat kCollapsedW = 58, kCollapsedH = 12, kExpandedH = 48, kDisc 
 #pragma mark - First-run setup
 
 // Mic, Accessibility, Input Monitoring, Screen & System Audio: name, System Settings pane, why, symbol.
+// Opens one page of Privacy & Security, such as Privacy_Microphone.
+static void BoloOpenPrivacyPane(NSString *anchor) {
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:[@"x-apple.systempreferences:com.apple.preference.security?" stringByAppendingString:anchor]]];
+}
+
 static NSArray<NSArray *> *SetupPermissions(void) {
     return @[@[@"Microphone", @"Privacy_Microphone", @"To hear you when you dictate or practise.", @"mic.fill"],
              @[@"Accessibility", @"Privacy_Accessibility", @"To type your words into whatever app you're using.", @"keyboard.fill"],
@@ -8358,8 +8431,17 @@ static NSArray<NSArray *> *SetupLanguages(void) {
 @implementation SetupWindow {
     __weak id<BoloHubActions> _actions;
     NSWindow *_window;
-    NSInteger _step;              // 0 about you, 1 permissions, 2 telling voices apart
-    BOOL _voiceStep;              // the voice splitter wasn't there when setup opened, so it gets a step
+    NSArray<NSString *> *_steps;  // about, perms, speech, notes, voices: worked out when setup opens
+    NSInteger _step;              // index into _steps
+    NSDictionary *_facts;         // what's on this Mac, from hubSetupFacts; nil while it's being checked
+    NSString *_engine;            // the AI engine picked on the notes step, or "none"
+    BOOL _tested;                 // that engine answered a test prompt
+    NSString *_testError;
+    BOOL _testing;
+    double _modelProgress;        // -1 before the speech model download starts
+    NSString *_modelError;
+    NSProgressIndicator *_modelBar;
+    NSString *_copied;            // the item whose command was just copied, for the "Copied" label
     double _voiceProgress;        // -1 before the download starts
     BOOL _voiceDone;
     NSString *_voiceError;
@@ -8382,8 +8464,17 @@ static SetupWindow *gSetup;
     gSetup->_editing = editing;
     NSDictionary *st = [actions hubSettings];
     // After macOS's "Quit & Reopen", carry on with the permissions rather than asking for the name again.
+    NSMutableArray *steps = [NSMutableArray arrayWithObject:@"about"];
+    if (!editing) {
+        [steps addObject:@"perms"];
+        if (![actions hubSpeechReady]) [steps addObject:@"speech"];
+        [steps addObject:@"notes"];
+        if (!BoloVoiceSplitInstalled()) [steps addObject:@"voices"];
+    }
+    gSetup->_steps = steps;
+    gSetup->_engine = [st[@"aiEngine"] length] ? st[@"aiEngine"] : @"claude";
+    // After macOS's "Quit & Reopen", carry on with the permissions rather than asking for the name again.
     gSetup->_step = editing || ![st[@"userName"] length] ? 0 : 1;
-    gSetup->_voiceStep = !editing && !BoloVoiceSplitInstalled();
     [gSetup build];
     [gSetup->_window center];
     [NSApp activateIgnoringOtherApps:YES];
@@ -8392,8 +8483,11 @@ static SetupWindow *gSetup;
 
 + (NSView *)previewWithActions:(id<BoloHubActions>)actions step:(NSInteger)step {
     SetupWindow *s = [[SetupWindow alloc] initWithActions:actions];
+    s->_steps = @[@"about", @"perms", @"speech", @"notes", @"voices"];
     s->_step = step;
-    s->_voiceStep = YES;
+    s->_engine = getenv("BOLO_SETUP_ENGINE") ? @(getenv("BOLO_SETUP_ENGINE")) : @"codex";
+    s->_facts = [actions hubSetupFacts];
+    if (getenv("BOLO_MODEL_PROGRESS")) s->_modelProgress = atof(getenv("BOLO_MODEL_PROGRESS"));
     if (getenv("BOLO_VOICE_PROGRESS")) s->_voiceProgress = atof(getenv("BOLO_VOICE_PROGRESS"));
     if (s->_voiceProgress >= 1) s->_voiceDone = YES;
     [s build];
@@ -8405,6 +8499,7 @@ static SetupWindow *gSetup;
         _actions = actions;
         _asked = [NSMutableSet set];
         _voiceProgress = -1;
+        _modelProgress = -1;
         _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 640, 700)
                                               styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskFullSizeContentView
                                                 backing:NSBackingStoreBuffered defer:NO];
@@ -8427,26 +8522,272 @@ static SetupWindow *gSetup;
     root.fill = Paper();
     _window.contentView = root;
     CGFloat x = 48, w = 640 - 96, y = 52;
-    NSString *kicker = _editing ? @"Your details" : [NSString stringWithFormat:@"Step %ld of %d", (long)_step + 1, _voiceStep ? 3 : 2];
+    NSString *kind = [self kind];
+    NSString *kicker = _editing ? @"Your details" : [NSString stringWithFormat:@"Step %ld of %lu", (long)_step + 1, (unsigned long)_steps.count];
     NSTextField *k = Text(kicker, Sans(13, NSFontWeightBold), Muted());
     k.frame = NSMakeRect(x, y, w, 18); [root addSubview:k];
     y += 24;
-    NSString *title = _step == 0 ? @"Tell Bolo about you" : _step == 1 ? @"Let Bolo in" : @"Tell voices apart";
+    NSDictionary *titles = @{@"about": @"Tell Bolo about you", @"perms": @"Let Bolo in", @"speech": @"Set up the speech engine",
+                             @"notes": @"Who writes your notes?", @"voices": @"Tell voices apart"};
+    NSString *title = titles[kind];
     NSTextField *t = Text(title, Display(30), Ink());
     t.frame = NSMakeRect(x, y, w, 38); [root addSubview:t];
     y += 46;
-    NSString *lede = _step == 0
+    NSString *lede = [kind isEqualToString:@"about"]
         ? @"The coach uses this to give you advice that fits your work. It stays on this Mac, and you can change it later in Settings."
-        : _step == 1 ? @"macOS asks you to switch on four things. Click Allow on each one, then turn Bolo on in the window that opens."
+        : [kind isEqualToString:@"perms"] ? @"macOS asks you to switch on four things. Click a card to open its page in System Settings, then turn Bolo on there."
+        : [kind isEqualToString:@"speech"] ? @"Bolo turns speech into text on this Mac, so your voice never leaves it. That needs two things. "
+          @"Bolo checks what's already here and shows only what's missing, one step at a time."
+        : [kind isEqualToString:@"notes"] ? @"An AI turns each meeting's transcript into a summary, action items and coaching. Pick the one you have, "
+          @"and Bolo walks you through setting it up. Only the transcript text is sent, never audio."
         : @"Optional, and you can skip it. With it, meeting notes say which person said what, instead of putting everyone else under \u201cOthers\u201d. "
           @"It also lets Bolo pick out your voice when you take a call on your phone's speaker.";
     NSTextField *l = [NSTextField wrappingLabelWithString:lede];
     l.font = Sans(14.5, NSFontWeightRegular); l.textColor = Muted();
     l.frame = NSMakeRect(x, y, w, TextHeight(lede, l.font, w) + 4); [root addSubview:l];
     y += l.frame.size.height + 24;
-    if (_step == 0) [self buildAboutIn:root x:x y:y w:w];
-    else if (_step == 1) [self buildPermissionsIn:root x:x y:y w:w];
-    else [self buildVoicesIn:root x:x y:y w:w];
+    if ([kind isEqualToString:@"about"]) [self buildAboutIn:root x:x y:y w:w];
+    else if ([kind isEqualToString:@"perms"]) [self buildPermissionsIn:root x:x y:y w:w];
+    else if ([kind isEqualToString:@"voices"]) [self buildVoicesIn:root x:x y:y w:w];
+    else [self buildChecklistIn:root x:x y:y w:w];
+}
+
+- (NSString *)kind { return (NSUInteger)_step < _steps.count ? _steps[(NSUInteger)_step] : @"about"; }
+
+- (void)nextStep {
+    if ((NSUInteger)_step + 1 >= _steps.count) { [self finish]; return; }
+    _step++;
+    _facts = nil;
+    [self build];
+}
+
+#pragma mark Guided checklists (speech engine, who writes notes)
+
+- (void)refreshFacts {
+    __weak typeof(self) weakSelf = self;
+    id<BoloHubActions> actions = _actions;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSDictionary *f = [actions hubSetupFacts];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            typeof(self) me = weakSelf;
+            if (!me) return;
+            BOOL changed = ![f isEqualToDictionary:me->_facts ?: @{}];
+            me->_facts = f;
+            // whisper.cpp found somewhere other than where Bolo was told to look: point Bolo at it.
+            if (changed && [f[@"whisper"] length]) [me->_actions hubSetSetting:@"whisperCli" value:f[@"whisper"]];
+            if (changed && me->_window.isVisible && ([[me kind] isEqualToString:@"speech"] || [[me kind] isEqualToString:@"notes"])) [me build];
+        });
+    });
+}
+
+static NSTextField *SetupWrap(NSString *s, NSFont *font, NSColor *color, CGFloat w) {
+    NSTextField *t = [NSTextField wrappingLabelWithString:s ?: @""];
+    t.font = font; t.textColor = color;
+    t.frame = NSMakeRect(0, 0, w, TextHeight(s ?: @"", font, w) + 4);
+    return t;
+}
+
+- (void)buildChecklistIn:(NSView *)root x:(CGFloat)x y:(CGFloat)y w:(CGFloat)w {
+    NSString *kind = [self kind];
+    BOOL notes = [kind isEqualToString:@"notes"];
+    if (notes) {
+        NSArray *engines = @[@[@"claude", @"Claude Code"], @[@"codex", @"Codex"], @[@"ollama", @"Ollama"], @[@"none", @"Not now"]];
+        NSMutableArray *labels = [NSMutableArray array];
+        for (NSArray *e in engines) [labels addObject:e[1]];
+        NSSegmentedControl *seg = [NSSegmentedControl segmentedControlWithLabels:labels
+                                                                     trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(enginePicked:)];
+        seg.font = Sans(13.5, NSFontWeightMedium);
+        for (NSUInteger i = 0; i < engines.count; i++) if ([engines[i][0] isEqualToString:_engine]) seg.selectedSegment = (NSInteger)i;
+        [seg sizeToFit];
+        seg.frame = NSMakeRect(x, y, MAX(seg.frame.size.width, 380), 30);
+        [root addSubview:seg];
+        y += 46;
+    }
+    NSArray *items = nil;
+    if (notes && [_engine isEqualToString:@"none"]) {
+        NSTextField *t = SetupWrap(@"No problem. Meetings still get a full transcript. Summaries, action items and coaching start once you pick an AI "
+                                   @"in Settings, under AI engine.", Sans(14, NSFontWeightRegular), Muted(), w);
+        [t setFrameOrigin:NSMakePoint(x, y)]; [root addSubview:t];
+        items = @[];
+    } else if (!_facts) {
+        NSTextField *t = Text(@"Checking what's on this Mac\u2026", Sans(14, NSFontWeightMedium), Muted());
+        t.frame = NSMakeRect(x, y, w, 20); [root addSubview:t];
+    } else {
+        NSMutableDictionary *f = [_facts mutableCopy];
+        f[@"tested"] = @(_tested);
+        if (_modelProgress >= 1) f[@"model"] = @YES;
+        items = BoloSetupSteps(notes ? @"notes" : @"speech", _engine, f);
+        NSUInteger current = NSNotFound;
+        for (NSUInteger i = 0; i < items.count; i++) if (![items[i][@"done"] boolValue]) { current = i; break; }
+        for (NSUInteger i = 0; i < items.count; i++) {
+            NSDictionary *it = items[i];
+            if (i == current) { y = [self currentItem:it number:i + 1 in:root x:x y:y w:w] + 10; continue; }
+            BOOL done = [it[@"done"] boolValue];
+            NSImageView *mark = [NSImageView imageViewWithImage:Symbol(done ? @"checkmark.circle.fill" : @"circle", 15, done ? GoodInk() : Faint()) ?: [NSImage new]];
+            mark.frame = NSMakeRect(x + 4, y + 2, 18, 18); [root addSubview:mark];
+            NSTextField *t = Text(it[@"title"], Sans(14, done ? NSFontWeightMedium : NSFontWeightRegular), done ? Ink() : Muted());
+            t.frame = NSMakeRect(x + 32, y + 2, w - 32, 19); [root addSubview:t];
+            if (done && [it[@"detail"] length] && [it[@"detail"] length] < 70) {
+                NSTextField *d = Text(it[@"detail"], Sans(12, NSFontWeightRegular), Faint());
+                d.frame = NSMakeRect(x + 32, y + 21, w - 32, 16); [root addSubview:d];
+                y += 16;
+            }
+            y += 32;
+        }
+        if (current == NSNotFound && items.count) {
+            NSTextField *ok = Text(notes ? @"All set. Bolo will write your notes with this." : @"All set. Bolo can turn speech into text.",
+                                   Sans(14, NSFontWeightBold), GoodInk());
+            ok.frame = NSMakeRect(x, y + 6, w, 20); [root addSubview:ok];
+        }
+    }
+    BOOL allDone = items != nil;
+    for (NSDictionary *it in items) allDone = allDone && [it[@"done"] boolValue];
+    BOOL last = (NSUInteger)_step + 1 >= _steps.count;
+    PrimaryButton *done = allDone ? Primary(last ? @"Start using Bolo" : @"Next", self, @selector(nextStep))
+                                  : Secondary(@"Skip for now", self, @selector(nextStep));
+    CGFloat dw = PrimaryWidth(done);
+    done.frame = NSMakeRect(x + w - dw, 700 - 48 - 40, dw, 40);
+    [root addSubview:done];
+    if (getenv("BOLO_UI_PREVIEW")) return;
+    if (!_facts) [self refreshFacts];
+    // Re-checks every few seconds, so finishing a command in Terminal ticks the step off by itself.
+    __weak typeof(self) weakSelf = self;
+    _poll = [NSTimer scheduledTimerWithTimeInterval:4 repeats:YES block:^(NSTimer *tm) {
+        typeof(self) me = weakSelf;
+        if (!me || !me->_window.isVisible) { [tm invalidate]; return; }
+        if (!me->_testing && me->_modelProgress < 0) [me refreshFacts];
+    }];
+}
+
+// The step to do now: what it is, why, the command to paste (with Copy) and anything Bolo can do itself.
+- (CGFloat)currentItem:(NSDictionary *)it number:(NSUInteger)n in:(NSView *)root x:(CGFloat)x y:(CGFloat)y w:(CGFloat)w {
+    FlippedView *card = [FlippedView new];
+    card.fill = Card(); card.border = CardEdge(); card.radius = 16;
+    [root addSubview:card];
+    CGFloat iw = w - 40, cy = 18;
+    NSTextField *num = Text([NSString stringWithFormat:@"Next: step %lu", (unsigned long)n], Sans(12, NSFontWeightBold), SaffronC(1));
+    num.frame = NSMakeRect(20, cy, iw, 16); [card addSubview:num];
+    cy += 20;
+    NSTextField *t = Text(it[@"title"], Sans(16, NSFontWeightBold), Ink());
+    t.frame = NSMakeRect(20, cy, iw, 22); [card addSubview:t];
+    cy += 28;
+    if ([it[@"detail"] length]) {
+        NSTextField *d = SetupWrap(it[@"detail"], Sans(13, NSFontWeightRegular), Muted(), iw);
+        [d setFrameOrigin:NSMakePoint(20, cy)]; [card addSubview:d];
+        cy += d.frame.size.height + 10;
+    }
+    NSString *button = it[@"button"];
+    if (button.length) {
+        BOOL busy = ([button isEqualToString:@"download-model"] && _modelProgress >= 0 && _modelProgress < 1) || ([button isEqualToString:@"test"] && _testing);
+        if (busy && [button isEqualToString:@"download-model"]) {
+            _modelBar = [NSProgressIndicator new];
+            _modelBar.style = NSProgressIndicatorStyleBar; _modelBar.indeterminate = NO;
+            _modelBar.minValue = 0; _modelBar.maxValue = 1; _modelBar.doubleValue = _modelProgress;
+            _modelBar.frame = NSMakeRect(20, cy + 4, iw, 12); [card addSubview:_modelBar];
+            cy += 26;
+        } else {
+            PrimaryButton *b = Primary(busy ? @"Testing\u2026" : (_modelError && [button isEqualToString:@"download-model"] ? @"Try again" : it[@"buttonTitle"]),
+                                       self, @selector(itemButton:));
+            b.identifier = button;
+            b.enabled = !busy;
+            CGFloat bw = MAX(110, PrimaryWidth(b));
+            b.frame = NSMakeRect(20, cy, bw, 34); [card addSubview:b];
+            cy += 44;
+        }
+        NSString *problem = [button isEqualToString:@"test"] ? _testError : [button isEqualToString:@"download-model"] ? _modelError : nil;
+        if (problem.length) {
+            NSTextField *e = SetupWrap(problem, Sans(12.5, NSFontWeightRegular), RGB(0.78, 0.25, 0.2), iw);
+            e.maximumNumberOfLines = 4;
+            e.frame = NSMakeRect(20, cy, iw, MIN(e.frame.size.height, 70)); [card addSubview:e];
+            cy += e.frame.size.height + 8;
+        }
+    }
+    if ([it[@"command"] length]) {
+        NSTextField *how = Text(button.length ? @"Or paste this into Terminal:" : @"Paste this into Terminal and press Return:",
+                                Sans(12.5, NSFontWeightMedium), Ink());
+        how.frame = NSMakeRect(20, cy, iw, 17); [card addSubview:how];
+        cy += 22;
+        NSFont *mono = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightRegular];
+        NSTextField *cmd = SetupWrap(it[@"command"], mono, Ink(), iw - 100);
+        cmd.selectable = YES;
+        FlippedView *box = [FlippedView new];
+        box.fill = Paper(); box.border = CardEdge(); box.radius = 10;
+        box.frame = NSMakeRect(20, cy, iw, cmd.frame.size.height + 20);
+        [cmd setFrameOrigin:NSMakePoint(12, 10)]; [box addSubview:cmd];
+        BOOL copied = [_copied isEqualToString:it[@"id"]];
+        __weak typeof(self) weakCopy = self;
+        BlockButton *copy = [BlockButton withTitle:copied ? @" Copied" : @" Copy" image:Symbol(copied ? @"checkmark" : @"doc.on.doc", 12, Ink())
+                                           handler:^(BlockButton *b) { [weakCopy copyCommand:b.identifier]; }];
+        copy.identifier = it[@"id"];
+        copy.font = Sans(12.5, NSFontWeightBold);
+        copy.frame = NSMakeRect(iw - 84, 8, 76, 22); [box addSubview:copy];
+        [card addSubview:box];
+        cy += box.frame.size.height + 10;
+        NSTextField *tip = SetupWrap(@"Open Terminal with Cmd + Space, type Terminal, press Return. Paste with Cmd + V. "
+                                     @"This page ticks the step off by itself when it's done.", Sans(12, NSFontWeightRegular), Faint(), iw);
+        [tip setFrameOrigin:NSMakePoint(20, cy)]; [card addSubview:tip];
+        cy += tip.frame.size.height + 4;
+    }
+    cy += 12;
+    card.frame = NSMakeRect(x, y, w, cy);
+    return y + cy;
+}
+
+- (void)copyCommand:(NSString *)ident {
+    NSMutableDictionary *f = [_facts mutableCopy]; f[@"tested"] = @(_tested);
+    for (NSDictionary *it in BoloSetupSteps([[self kind] isEqualToString:@"notes"] ? @"notes" : @"speech", _engine, f))
+        if ([it[@"id"] isEqualToString:ident] && [it[@"command"] length]) {
+            [NSPasteboard.generalPasteboard clearContents];
+            [NSPasteboard.generalPasteboard setString:it[@"command"] forType:NSPasteboardTypeString];
+        }
+    _copied = ident;
+    [self build];
+}
+
+- (void)enginePicked:(NSSegmentedControl *)seg {
+    NSArray *ids = @[@"claude", @"codex", @"ollama", @"none"];
+    _engine = ids[(NSUInteger)MAX(0, seg.selectedSegment)];
+    _tested = NO; _testError = nil; _copied = nil;
+    if (![_engine isEqualToString:@"none"]) [_actions hubSetSetting:@"aiEngine" value:_engine];
+    [self build];
+}
+
+- (void)itemButton:(NSButton *)b {
+    NSString *what = b.identifier;
+    if ([what isEqualToString:@"open-ollama"]) {
+        [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"https://ollama.com/download"]];
+    } else if ([what isEqualToString:@"test"]) {
+        _testing = YES; _testError = nil;
+        [self build];
+        __weak typeof(self) weakSelf = self;
+        [_actions hubTestAIEngine:^(NSString *error) {
+            typeof(self) me = weakSelf;
+            if (!me) return;
+            me->_testing = NO; me->_tested = !error; me->_testError = error;
+            [me build];
+        }];
+    } else if ([what isEqualToString:@"download-model"]) {
+        NSString *path = _facts[@"modelPath"];
+        if (!path.length) return;
+        NSMutableDictionary *dl = [BoloSpeechModelDownload() mutableCopy];
+        dl[@"makes"] = path.lastPathComponent;
+        _modelProgress = 0; _modelError = nil;
+        [self build];
+        __weak typeof(self) weakSelf = self;
+        BoloDownloadFiles(path.stringByDeletingLastPathComponent, @[dl], ^(double f) {
+            typeof(self) me = weakSelf;
+            if (!me) return;
+            me->_modelProgress = MIN(f, 0.999);
+            me->_modelBar.doubleValue = f;
+        }, ^(NSString *error) {
+            typeof(self) me = weakSelf;
+            if (!me) return;
+            me->_modelProgress = error ? -1 : 1;
+            me->_modelError = error;
+            [me refreshFacts];
+            [me build];
+        });
+    }
 }
 
 static NSTextField *SetupField(NSString *value, NSString *placeholder) {
@@ -8566,8 +8907,7 @@ static CGFloat SetupLabel(NSView *root, NSString *s, CGFloat x, CGFloat y, CGFlo
     [_actions hubSetSetting:@"language" value:_language.selectedItem.representedObject ?: @"en"];
     if (_learned) BoloSetLearnedNote(_learned.string);
     if (_editing) { [_window close]; return; }
-    _step = 1;
-    [self build];
+    [self nextStep];
 }
 
 - (NSString *)permissionState {
@@ -8586,6 +8926,13 @@ static CGFloat SetupLabel(NSView *root, NSString *s, CGFloat x, CGFloat y, CGFlo
         card.fill = ok ? GoodTint() : Card(); card.border = CardEdge(); card.radius = 16;
         card.frame = NSMakeRect(x, y, w, 84);
         [root addSubview:card];
+        // The whole card is a way into the matching page in Privacy & Security, allowed or not.
+        __weak typeof(self) weakSelf = self;
+        BlockButton *whole = [BlockButton withTitle:@"" image:nil handler:^(BlockButton *b) { [weakSelf openPermission:b.identifier]; }];
+        whole.identifier = p[0];
+        whole.frame = card.bounds;
+        whole.toolTip = [NSString stringWithFormat:@"Open %@ in System Settings", p[0]];
+        [card addSubview:whole];
         NSImageView *iv = [NSImageView imageViewWithImage:Symbol(p[3], 18, ok ? GoodInk() : Ink()) ?: [NSImage new]];
         iv.frame = NSMakeRect(18, 18, 24, 24); [card addSubview:iv];
         NSTextField *n = Text(p[0], Sans(15, NSFontWeightBold), Ink());
@@ -8595,9 +8942,11 @@ static CGFloat SetupLabel(NSView *root, NSString *s, CGFloat x, CGFloat y, CGFlo
         why.frame = NSMakeRect(54, 39, w - 54 - 150, 36); [card addSubview:why];
         if (ok) {
             NSImageView *tick = [NSImageView imageViewWithImage:Symbol(@"checkmark.circle.fill", 16, GoodInk()) ?: [NSImage new]];
-            tick.frame = NSMakeRect(w - 104, 30, 20, 20); [card addSubview:tick];
+            tick.frame = NSMakeRect(w - 104, 24, 20, 20); [card addSubview:tick];
             NSTextField *done = Text(@"Allowed", Sans(14, NSFontWeightBold), GoodInk());
-            done.frame = NSMakeRect(w - 80, 31, 70, 19); [card addSubview:done];
+            done.frame = NSMakeRect(w - 80, 25, 70, 19); [card addSubview:done];
+            NSTextField *open = Text(@"Settings \u203a", Sans(12, NSFontWeightMedium), Muted());
+            open.frame = NSMakeRect(w - 80, 45, 70, 16); [card addSubview:open];
         } else {
             PrimaryButton *b = Primary(@"Allow", self, @selector(allowPressed:));
             b.identifier = p[0];
@@ -8618,8 +8967,7 @@ static CGFloat SetupLabel(NSView *root, NSString *s, CGFloat x, CGFloat y, CGFlo
     tipField.frame = NSMakeRect(x, y, w - 190, TextHeight(tip, tipField.font, w - 190) + 4);
     [root addSubview:tipField];
 
-    PrimaryButton *done = _voiceStep ? (all ? Primary(@"Next", self, @selector(toVoices)) : Secondary(@"Do this later", self, @selector(toVoices)))
-                        : all ? Primary(@"Start using Bolo", self, @selector(finish)) : Secondary(@"Finish later", self, @selector(finish));
+    PrimaryButton *done = all ? Primary(@"Next", self, @selector(nextStep)) : Secondary(@"Do this later", self, @selector(nextStep));
     CGFloat dw = PrimaryWidth(done);
     done.frame = NSMakeRect(x + w - dw, 700 - 48 - 40, dw, 40);
     [root addSubview:done];
@@ -8633,28 +8981,30 @@ static CGFloat SetupLabel(NSView *root, NSString *s, CGFloat x, CGFloat y, CGFlo
     }];
 }
 
-- (void)allowPressed:(NSButton *)b {
-    NSString *name = b.identifier;
+- (void)allowPressed:(NSButton *)b { [self openPermission:b.identifier]; }
+
+// Takes you to the switch for this permission. macOS only lists Bolo on some of these pages once Bolo has
+// asked for it, so the first time it asks (which also shows macOS's own prompt) and then opens the page.
+- (void)openPermission:(NSString *)name {
     NSArray *perm = nil;
     for (NSArray *p in SetupPermissions()) if ([p[0] isEqualToString:name]) perm = p;
+    if (!perm) return;
+    BOOL granted = BoloPermissionGranted(name);
     BOOL first = ![_asked containsObject:name];
     [_asked addObject:name];
-    // The first click shows macOS's own prompt, which also puts Bolo in the Settings list.
-    // Later clicks go straight to the right Settings page.
     if ([name isEqualToString:@"Microphone"] && [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] == AVAuthorizationStatusNotDetermined) {
-        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(__unused BOOL granted) {}];
+        // macOS's own Allow prompt is the one-click way for the microphone; no Settings page needed.
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(__unused BOOL ok) {}];
         return;
     }
-    if (first && [name isEqualToString:@"Accessibility"]) {
-        AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)@{(__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES});
-        return;
+    if (first && !granted) {
+        if ([name isEqualToString:@"Accessibility"]) AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)@{(__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES});
+        else if ([name isEqualToString:@"Input Monitoring"]) CGRequestListenEventAccess();
+        else if ([name hasPrefix:@"Screen"]) CGRequestScreenCaptureAccess();
     }
-    if (first && [name isEqualToString:@"Input Monitoring"] && CGRequestListenEventAccess()) return;
-    if (first && [name hasPrefix:@"Screen"] && CGRequestScreenCaptureAccess()) return;
-    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:[@"x-apple.systempreferences:com.apple.preference.security?" stringByAppendingString:perm[1]]]];
+    BoloOpenPrivacyPane(perm[1]);
 }
 
-- (void)toVoices { _step = 2; [self build]; }
 
 static NSString *SetupMB(double bytes) { return [NSString stringWithFormat:@"%.0f MB", bytes / 1e6]; }
 
@@ -8737,7 +9087,7 @@ static NSString *SetupMB(double bytes) { return [NSString stringWithFormat:@"%.0
         if (!me) return;
         me->_voiceError = error;
         me->_voiceDone = !error;
-        if (me->_window.isVisible && me->_step == 2) [me build];
+        if (me->_window.isVisible && [[me kind] isEqualToString:@"voices"]) [me build];
     });
 }
 

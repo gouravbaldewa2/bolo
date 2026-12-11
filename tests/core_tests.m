@@ -282,6 +282,41 @@ int main(int argc, const char *argv[]) {
                 CheckTrue(@"notes with no voices are fine", !BoloNotesOutOfStep(@"Gourav will send it", tr));
                 CheckTrue(@"plain transcript lines count too", !BoloNotesOutOfStep(@"Others 2", @"[00:00:02] Others 2: hello"));
             }
+            {
+                // Guided setup: what shows up, in what order, for a bare Mac and for one that has things.
+                NSArray *(^ids)(NSArray *) = ^NSArray *(NSArray *items) { return [items valueForKey:@"id"]; };
+                NSDictionary *bare = @{@"clt": @NO, @"brew": @"", @"whisper": @"", @"model": @NO, @"modelPath": @"/Users/x/models/whisper-ggml/m.bin",
+                                       @"claude": @"", @"npm": @"", @"codex": @"", @"ollamaApp": @NO, @"ollama": @"", @"ollamaRunning": @NO,
+                                       @"ollamaModels": @0, @"memoryGB": @8};
+                NSArray *sp = BoloSetupSteps(@"speech", nil, bare);
+                CheckTrue(@"bare Mac: tools, Homebrew, whisper, then the model", [ids(sp) isEqualToArray:@[@"clt", @"brew", @"whisper", @"model"]]);
+                CheckTrue(@"whisper is installed with Homebrew's full path, so PATH doesn't matter",
+                          [sp[2][@"command"] isEqualToString:@"/opt/homebrew/bin/brew install whisper-cpp"]);
+                CheckTrue(@"the model can be downloaded by Bolo or by a pasted command",
+                          [sp[3][@"button"] isEqualToString:@"download-model"] && [sp[3][@"command"] hasPrefix:@"mkdir -p "]);
+                NSMutableDictionary *has = [bare mutableCopy];
+                has[@"whisper"] = @"/Users/x/.local/bin/whisper-cli"; has[@"model"] = @YES;
+                NSArray *sp2 = BoloSetupSteps(@"speech", nil, has);
+                CheckTrue(@"whisper found anywhere means no Homebrew steps", [ids(sp2) isEqualToArray:@[@"whisper", @"model"]] &&
+                          [[sp2 valueForKey:@"done"] isEqualToArray:@[@YES, @YES]]);
+                NSArray *cx = BoloSetupSteps(@"notes", @"codex", bare);
+                CheckTrue(@"codex on a bare Mac: Homebrew, Node, Codex, sign in", [ids(cx) isEqualToArray:@[@"clt", @"brew", @"node", @"codex", @"signin"]]);
+                NSMutableDictionary *locked = [bare mutableCopy];
+                locked[@"npm"] = @"/usr/local/bin/npm"; locked[@"npmWritable"] = @NO;
+                NSArray *cx2 = BoloSetupSteps(@"notes", @"codex", locked);
+                CheckTrue(@"npm that can't write globally gets a home-folder install", [ids(cx2) isEqualToArray:@[@"codex", @"signin"]] &&
+                          [cx2[0][@"command"] containsString:@"config set prefix ~/.npm-global"]);
+                NSArray *ol = BoloSetupSteps(@"notes", @"ollama", bare);
+                CheckTrue(@"ollama on 8 GB suggests a small model", [ol[2][@"command"] hasSuffix:@"pull llama3.2:3b"]);
+                NSMutableDictionary *big = [bare mutableCopy]; big[@"memoryGB"] = @32;
+                CheckTrue(@"ollama on 32 GB suggests a bigger model", [BoloSetupSteps(@"notes", @"ollama", big)[2][@"command"] hasSuffix:@"pull qwen2.5:7b"]);
+                CheckTrue(@"ollama context never below 8k", BoloOllamaContextSize(500) == 8192);
+                CheckTrue(@"an hour-long transcript (60k chars) gets a window that holds it", BoloOllamaContextSize(60000) >= 60000 / 3 + 3000);
+                CheckTrue(@"ollama context is capped", BoloOllamaContextSize(10000000) == 65536);
+                NSArray *cl = BoloSetupSteps(@"notes", @"claude", bare);
+                CheckTrue(@"claude: install, then sign in and test", [ids(cl) isEqualToArray:@[@"claude", @"signin"]] &&
+                          [cl[1][@"button"] isEqualToString:@"test"]);
+            }
             NSDictionary *ps = BoloParseSummaryJSON(@"{\"overview\": \"x\", \"action_items\": [{\"text\": \"Send it\", \"due\": \"by Thursday\", \"due_date\": \"Thursday\", \"topic\": \"Launch\"}]}");
             CheckTrue(@"due words kept, a due date that isn't a date dropped", [ps[@"action_items"][0][@"due"] isEqualToString:@"by Thursday"] &&
                       [ps[@"action_items"][0][@"due_date"] isEqualToString:@""]);
@@ -1066,6 +1101,18 @@ int main(int argc, const char *argv[]) {
             NSCountedSet *v = [NSCountedSet set];
             for (NSDictionary *sg in all) if ([sg[@"voice"] integerValue]) [v addObject:sg[@"voice"]];
             for (NSNumber *k in [v.allObjects sortedArrayUsingSelector:@selector(compare:)]) printf("Others %ld: %lu lines\n", (long)k.integerValue, (unsigned long)[v countForObject:k]);
+            return 0;
+        }
+        if ([args containsObject:@"--setup-facts"]) {
+            // Prints what guided setup sees on this Mac, and the checklists it would show.
+            BoloConfig *sc = [BoloConfig load];
+            NSDate *t0 = [NSDate date];
+            NSDictionary *f = BoloSetupFacts(sc);
+            printf("facts in %.1f s: %s\n", -[t0 timeIntervalSinceNow], f.description.UTF8String);
+            for (NSArray *k in @[@[@"speech", @""], @[@"notes", @"claude"], @[@"notes", @"codex"], @[@"notes", @"ollama"]])
+                for (NSDictionary *i in BoloSetupSteps(k[0], k[1], f))
+                    printf("%s/%s  %s  %s  |  %s\n", [k[0] UTF8String], [k[1] UTF8String], [i[@"done"] boolValue] ? "done" : "todo",
+                           [i[@"title"] UTF8String], [i[@"command"] ?: @"" UTF8String]);
             return 0;
         }
         NSUInteger vii = [args indexOfObject:@"--voice-install"];
