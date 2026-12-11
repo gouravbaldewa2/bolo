@@ -131,6 +131,15 @@ static BOOL ReduceMotion(void) { return NSWorkspace.sharedWorkspace.accessibilit
 
 // Every filled, rounded panel (radius 12 or more) is a raised card: a soft shadow under it and, for cards
 // small enough to be one thing (not a whole page column), a lift and a light sheen that follows the pointer.
+// Anything you can click shows the pointing hand, so it feels clickable before you try it. Buttons with
+// their own cursor rules (PrimaryButton, PillTab) override this.
+@implementation NSButton (BoloPointer)
+- (void)resetCursorRects { if (self.enabled && !self.hidden) [self addCursorRect:self.bounds cursor:NSCursor.pointingHandCursor]; }
+@end
+@implementation NSSegmentedControl (BoloPointer)
+- (void)resetCursorRects { if (self.enabled) [self addCursorRect:self.bounds cursor:NSCursor.pointingHandCursor]; }
+@end
+
 @interface FlippedView : NSView
 @property (nonatomic, strong) NSColor *fill;
 @property (nonatomic, strong) NSColor *border;
@@ -902,16 +911,68 @@ static NSString *DayTitle(NSDate *day) {
 @property (nonatomic) NSInteger index;
 @property (nonatomic, copy) void (^onClick)(NSInteger);
 @end
-@implementation MeetingItem
+@implementation MeetingItem {
+    NSTrackingArea *_area;
+    BOOL _over;
+}
 - (void)mouseDown:(NSEvent *)e { if (self.onClick) self.onClick(self.index); }
+- (void)resetCursorRects { [self addCursorRect:self.bounds cursor:NSCursor.pointingHandCursor]; }
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (_area) [self removeTrackingArea:_area];
+    _area = [[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect
+                                           owner:self userInfo:@{@"item": @YES}];
+    [self addTrackingArea:_area];
+}
+- (void)mouseEntered:(NSEvent *)e { if (e.trackingArea == _area) { _over = YES; self.needsDisplay = YES; } else [super mouseEntered:e]; }
+- (void)mouseExited:(NSEvent *)e { if (e.trackingArea == _area) { _over = NO; self.needsDisplay = YES; } else [super mouseExited:e]; }
+- (void)drawRect:(NSRect)r {
+    // Unselected rows have no fill, so the hover tint is what tells you they can be picked.
+    if (_over && !self.fill) {
+        [[Ink() colorWithAlphaComponent:0.05] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:self.radius yRadius:self.radius] fill];
+    }
+    [super drawRect:r];
+}
 @end
 
 // A borderless button that runs a block, so rows can carry their own actions.
 @interface BlockButton : NSButton
 @property (nonatomic, copy) void (^handler)(BlockButton *b);
+@property (nonatomic) CGFloat hoverRadius;   // corner of the hover wash on an overlay; 12 if unset
 + (instancetype)withTitle:(NSString *)title image:(NSImage *)image handler:(void (^)(BlockButton *b))handler;
 @end
-@implementation BlockButton
+@implementation BlockButton {
+    NSTrackingArea *_area;
+    BOOL _over;
+}
+- (BOOL)overlay { return !self.title.length && !self.image; }
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (_area) [self removeTrackingArea:_area];
+    _area = [[NSTrackingArea alloc] initWithRect:NSZeroRect options:NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow | NSTrackingInVisibleRect
+                                           owner:self userInfo:nil];
+    [self addTrackingArea:_area];
+}
+- (void)mouseEntered:(NSEvent *)e { _over = YES; self.needsDisplay = YES; }
+- (void)mouseExited:(NSEvent *)e { _over = NO; self.needsDisplay = YES; }
+- (void)setEnabled:(BOOL)on { [super setEnabled:on]; [self.window invalidateCursorRectsForView:self]; }
+- (void)drawRect:(NSRect)r {
+    if ([self overlay]) {
+        // An overlay covers a whole row or card; a light wash under the pointer shows the whole thing is one target.
+        if (_over && self.enabled) {
+            [[Ink() colorWithAlphaComponent:self.isHighlighted ? 0.09 : 0.05] setFill];
+            CGFloat rad = self.hoverRadius > 0 ? self.hoverRadius : 12;
+            [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:rad yRadius:rad] fill];
+        }
+        return;
+    }
+    if (_over && self.enabled) {
+        [[Ink() colorWithAlphaComponent:0.06] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:6 yRadius:6] fill];
+    }
+    [super drawRect:r];
+}
 + (instancetype)withTitle:(NSString *)title image:(NSImage *)image handler:(void (^)(BlockButton *))handler {
     BlockButton *b = [BlockButton new];
     b.bordered = NO;
@@ -4007,6 +4068,18 @@ static NSString *ShortDate(NSDate *d) {
         } else ly += 4;
         if (!scored) continue;
         BOOL picked = [_skillFilter isEqualToString:s[@"key"]];
+        // A link-style line under each skill says what clicking does, and how many rewrites are waiting.
+        NSUInteger count = 0;
+        for (NSDictionary *mo in r[@"moments"]) if ([mo[@"skill"] isEqualToString:s[@"key"]]) count++;
+        BOOL searched = [r[@"searchedSkills"] isKindOfClass:[NSArray class]] && [r[@"searchedSkills"] containsObject:s[@"key"]];
+        NSString *cta = picked ? @"Showing its rewrites. Click again to see all"
+            : [s[@"key"] isEqualToString:@"voice"] ? @"How to work on it \u203A"
+            : count ? [NSString stringWithFormat:@"%lu rewrite%@ \u203A", (unsigned long)count, count == 1 ? @"" : @"s"]
+            : searched ? @"No rewrite in this meeting" : @"Find a rewrite \u203A";
+        NSTextField *link = Text(cta, Sans(12, NSFontWeightSemibold), searched && !count && !picked ? Faint() : Indigo());
+        link.frame = NSMakeRect(in, ly - 4, leftW, 16);
+        [card addSubview:link];
+        ly += 18;
         if (picked) {
             FlippedView *hl = [FlippedView new];
             hl.fill = Track(); hl.border = Indigo(); hl.radius = 12;
