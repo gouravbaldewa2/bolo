@@ -1100,6 +1100,7 @@ static FlippedView *RoleTag(NSString *type) {
     FlippedView *_bannerBox, *_detailBox, *_askBox, *_answerBox;
     NSButton *_start, *_ask, *_askBtn, *_phone;
     BlockButton *_copy, *_finder, *_regen, *_expandAll, *_trash, *_share, *_more, *_search, *_fold, *_prev, *_next, *_popout, *_folderChip;
+    BOOL _writingRecap;
     NSTextView *_notesView;
     NSTextField *_notesHint;
     NSUInteger _notesGen;
@@ -2730,6 +2731,9 @@ static NSAttributedString *StyledMarkdown(NSString *md, CGFloat base) {
     [self item:@"Share summary and transcript..." action:@selector(shareWithTranscript) in:menu].representedObject = from;
     [menu addItem:NSMenuItem.separatorItem];
     [self item:@"Email a recap..." action:@selector(emailRecap) in:menu];
+    NSString *dir = [self current][@"dir"];
+    if (dir && [[NSFileManager defaultManager] fileExistsAtPath:[dir stringByAppendingPathComponent:@"recap.json"]])
+        [self item:@"Write a fresh recap..." action:@selector(emailFreshRecap) in:menu];
     [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, NSHeight(from.bounds) + 4) inView:from];
 }
 
@@ -2748,8 +2752,15 @@ static NSAttributedString *StyledMarkdown(NSString *md, CGFloat base) {
 }
 
 // Opens a Mail draft; you check it and press Send yourself.
-- (void)emailRecap {
-    [self flushNotes];
+- (void)openMailDraftWithSubject:(NSString *)subject body:(NSString *)body {
+    NSSharingService *mail = [NSSharingService sharingServiceNamed:NSSharingServiceNameComposeEmail];
+    mail.subject = subject;
+    if ([mail canPerformWithItems:@[body]]) [mail performWithItems:@[body]];
+    else [_actions hubCopyText:body];
+}
+
+// The plain recap from the notes, used when Claude can't write one.
+- (void)emailTemplateRecap {
     NSDictionary *m = [self current];
     if (!m) return;
     NSMutableString *body = [NSMutableString stringWithFormat:@"Hi all,\n\nHere's a quick recap of %@ (%@).\n\n", m[@"title"], [self whenLine]];
@@ -2767,10 +2778,43 @@ static NSAttributedString *StyledMarkdown(NSString *md, CGFloat base) {
     if (!_summary && _summaryPlain.length) [body appendFormat:@"%@\n\n", BoloMarkdownToPlain(_summaryPlain)];
     NSString *me = [_actions hubSettings][@"userName"];
     [body appendString:[me length] ? [@"Thanks,\n" stringByAppendingString:me] : @"Thanks"];
-    NSSharingService *mail = [NSSharingService sharingServiceNamed:NSSharingServiceNameComposeEmail];
-    mail.subject = [@"Recap: " stringByAppendingString:m[@"title"]];
-    if ([mail canPerformWithItems:@[body]]) [mail performWithItems:@[body]];
-    else [_actions hubCopyText:body];
+    [self openMailDraftWithSubject:[@"Recap: " stringByAppendingString:m[@"title"]] body:body];
+}
+
+- (void)emailRecap { [self writeRecapFresh:NO]; }
+- (void)emailFreshRecap { [self writeRecapFresh:YES]; }
+
+// Claude writes the email only when you ask. A saved one opens straight away.
+- (void)writeRecapFresh:(BOOL)fresh {
+    [self flushNotes];
+    NSDictionary *m = [self current];
+    if (!m || _writingRecap) return;
+    if (!BoloMeetingTypeIsCoached(BoloMeetingTypeInDir(m[@"dir"], nil))) {
+        NSAlert *a = [NSAlert new];
+        a.messageText = @"Personal meetings don't get a recap";
+        a.informativeText = @"Bolo keeps personal meetings out of anything it writes for other people.";
+        [a addButtonWithTitle:@"OK"];
+        [a beginSheetModalForWindow:self.window completionHandler:nil];
+        return;
+    }
+    _writingRecap = YES;
+    NSString *idle = _share.title;
+    _share.title = @" Writing the recap...";
+    __weak typeof(self) weakSelf = self;
+    [_actions hubWriteRecapInDir:m[@"dir"] fresh:fresh completion:^(NSDictionary *recap, NSString *err) {
+        NotetakerView *me = weakSelf;
+        if (!me) return;
+        me->_writingRecap = NO;
+        me->_share.title = idle;
+        if (recap) { [me openMailDraftWithSubject:recap[@"subject"] body:recap[@"body"]]; return; }
+        NSAlert *a = [NSAlert new];
+        a.messageText = @"Couldn't write the recap";
+        a.informativeText = [err stringByAppendingString:@"\n\nBolo can open the simple version built from the notes instead."];
+        [a addButtonWithTitle:@"Open simple version"]; [a addButtonWithTitle:@"Cancel"];
+        [a beginSheetModalForWindow:me.window completionHandler:^(NSModalResponse r) {
+            if (r == NSAlertFirstButtonReturn) [me emailTemplateRecap];
+        }];
+    }];
 }
 
 // Asks for one line of text in a sheet.

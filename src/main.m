@@ -2259,6 +2259,28 @@ static NSString *ReminderStampPath(void) { return [[BoloConfig supportDir] strin
         dispatch_async(dispatch_get_main_queue(), ^{ done(err); });
     });
 }
+- (void)hubWriteRecapInDir:(NSString *)dir fresh:(BOOL)fresh completion:(void (^)(NSDictionary *, NSString *))done {
+    BoloConfig *cfg = _cfg;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *saved = [dir stringByAppendingPathComponent:@"recap.json"];
+        NSData *old = fresh ? nil : [NSData dataWithContentsOfFile:saved];
+        id cached = old ? [NSJSONSerialization JSONObjectWithData:old options:0 error:nil] : nil;
+        NSDictionary *out = [cached isKindOfClass:[NSDictionary class]] && [cached[@"body"] length] ? cached : nil;
+        NSString *err = nil;
+        if (!out) {
+            NSString *md = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:@"transcript.md"] encoding:NSUTF8StringEncoding error:nil];
+            NSData *sd = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:@"summary.json"]];
+            id summary = sd ? [NSJSONSerialization JSONObjectWithData:sd options:0 error:nil] : nil;
+            out = BoloWriteRecap(cfg, [summary isKindOfClass:[NSDictionary class]] ? summary : nil, md, &err);
+            if (out) {
+                [[NSJSONSerialization dataWithJSONObject:out options:NSJSONWritingPrettyPrinted error:nil] writeToFile:saved atomically:YES];
+                [[NSString stringWithFormat:@"Subject: %@\n\n%@\n", out[@"subject"], out[@"body"]] writeToFile:[dir stringByAppendingPathComponent:@"recap.md"]
+                                                                                                      atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{ done(out, out ? nil : (err ?: @"No recap came back.")); });
+    });
+}
 - (void)hubFindMomentsForSkill:(NSString *)skill inDir:(NSString *)dir completion:(void (^)(NSString *))done {
     BoloConfig *cfg = _cfg;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -2958,6 +2980,7 @@ static void RenderPill(PillView *v, NSString *path, NSColor *bg) {
 - (void)hubStartRoomNotes {}
 - (void)hubCoachMeetingInDir:(NSString *)dir completion:(void (^)(NSString *))done { done(nil); }
 - (void)hubFindMomentsForSkill:(NSString *)skill inDir:(NSString *)dir completion:(void (^)(NSString *))done { done(nil); }
+- (void)hubWriteRecapInDir:(NSString *)dir fresh:(BOOL)fresh completion:(void (^)(NSDictionary *, NSString *))done { done(@{@"subject": @"Recap", @"body": @"Hi,\n\nThanks for the time today."}, nil); }
 @end
 
 static void SaveView(NSView *v, NSString *path) {

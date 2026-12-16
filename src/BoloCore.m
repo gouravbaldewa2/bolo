@@ -2400,6 +2400,54 @@ NSString *BoloMeetingContext(NSArray<NSDictionary *> *meetings, NSString *questi
     return ctx;
 }
 
+#pragma mark - Recap email
+
+NSDictionary *BoloParseRecap(NSString *reply) {
+    NSRange open = [reply rangeOfString:@"{"], close = [reply rangeOfString:@"}" options:NSBackwardsSearch];
+    if (open.location == NSNotFound || close.location == NSNotFound || close.location <= open.location) return nil;
+    id json = [NSJSONSerialization JSONObjectWithData:[[reply substringWithRange:NSMakeRange(open.location, close.location - open.location + 1)]
+                                                       dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    if (![json isKindOfClass:[NSDictionary class]]) return nil;
+    NSCharacterSet *ws = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+    NSString *subject = [BoloHumanizeText(Str(json[@"subject"])) stringByTrimmingCharactersInSet:ws];
+    NSString *body = [BoloHumanizeText(Str(json[@"body"])) stringByTrimmingCharactersInSet:ws];
+    if (!subject.length || !body.length) return nil;
+    return @{@"subject": subject, @"body": body};
+}
+
+NSDictionary *BoloWriteRecap(BoloConfig *cfg, NSDictionary *summary, NSString *transcript, NSString **errorOut) {
+    NSMutableString *notes = [NSMutableString string];
+    if ([summary[@"overview"] length]) [notes appendFormat:@"Summary: %@\n\n", summary[@"overview"]];
+    if ([summary[@"decisions"] count]) {
+        [notes appendString:@"Decisions:\n"];
+        for (NSDictionary *d in summary[@"decisions"]) [notes appendFormat:@"- %@\n", d[@"text"]];
+        [notes appendString:@"\n"];
+    }
+    if ([summary[@"action_items"] count]) [notes appendFormat:@"Action items:\n%@\n\n", BoloActionChecklist(summary)];
+    // A very long transcript is cut at the end: the notes above already carry the whole meeting.
+    NSString *t = transcript.length > 90000 ? [transcript substringToIndex:90000] : (transcript ?: @"");
+    if (!notes.length && !t.length) { if (errorOut) *errorOut = @"This meeting has no notes or transcript yet."; return nil; }
+    NSString *me = cfg.userName.length ? [NSString stringWithFormat:@" The user is called %@.", cfg.userName] : @"";
+    NSString *prompt = [NSString stringWithFormat:
+        @"You write the follow-up email the user sends to the other people after a meeting.%@ 'Me' in the transcript is the user. "
+        @"The notes (summary, decisions, action items) and then the transcript arrive on standard input.\n"
+        @"Reply with ONE JSON object only (no prose, no code fences): {\"subject\": \"...\", \"body\": \"...\"}\n"
+        @"Write as the user, in first person, to the people on the other side. The subject names the topic in under eight words. "
+        @"The body is plain text, no markdown, under 150 words: a short greeting, two to four lines on what was agreed, "
+        @"what the user promised (with a date only where one was said), what the user needs from them, then a sign-off with the user's first name. "
+        @"Use a short list only when there are three or more separate promises.\n"
+        @"State only what was said in the meeting. Never promise anything the user did not promise, and never add dates, prices or names "
+        @"that are not in the notes or transcript. Leave out small talk and anything private or sensitive.%@",
+        me, BoloHumanStyle()];
+    NSString *input = [NSString stringWithFormat:@"%@=== TRANSCRIPT ===\n%@", notes, t];
+    NSString *err = nil;
+    NSString *reply = AskClaude(cfg, cfg.claudeModel, prompt, input, 300, &err);
+    if (!reply) { if (errorOut) *errorOut = err; return nil; }
+    NSDictionary *out = BoloParseRecap(reply);
+    if (!out && errorOut) *errorOut = @"The recap came back in a shape Bolo could not read. Try again.";
+    return out;
+}
+
 NSDictionary *BoloAskMeetings(BoloConfig *cfg, NSString *question, NSArray<NSDictionary *> *meetings, NSString **errorOut) {
     NSArray *used = nil;
     NSString *ctx = BoloMeetingContext(meetings, question, &used);

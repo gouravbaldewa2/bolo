@@ -54,6 +54,7 @@ void BoloApplyCapturePrivacy(void);
 - (void)hubSetCoachModel:(NSString *)model;
 - (void)hubCoachMeetingInDir:(NSString *)dir completion:(void (^)(NSString *_Nullable error))done;
 // More rewrites for one scorecard skill, added to that meeting's coach.json.
+- (void)hubWriteRecapInDir:(NSString *)dir fresh:(BOOL)fresh completion:(void (^)(NSDictionary *_Nullable recap, NSString *_Nullable error))done;
 - (void)hubFindMomentsForSkill:(NSString *)skill inDir:(NSString *)dir completion:(void (^)(NSString *_Nullable error))done;
 // voice gym: one practice rep recorded from the microphone, then transcribed, measured and (if the rep needs it) coached
 - (nullable NSString *)hubStartRep;                      // error message, or nil when recording started

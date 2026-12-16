@@ -321,6 +321,9 @@ double BoloTimestampSeconds(NSString *_Nullable stamp);
 NSString *BoloMeetingContext(NSArray<NSDictionary *> *meetings, NSString *question,
                              NSArray<NSDictionary *> *_Nullable *_Nullable usedOut);
 // {"answer": markdown, "sources": [{"meeting": index into used meetings, "dir", "title", "at", "quote"}]}
+// The follow-up email for one meeting, written only when asked. Returns @{subject, body}, or nil with errorOut set.
+NSDictionary *_Nullable BoloParseRecap(NSString *reply);
+NSDictionary *_Nullable BoloWriteRecap(BoloConfig *cfg, NSDictionary *_Nullable summary, NSString *_Nullable transcriptMarkdown, NSString *_Nullable *_Nullable errorOut);
 NSDictionary *_Nullable BoloAskMeetings(BoloConfig *cfg, NSString *question, NSArray<NSDictionary *> *meetings,
                                         NSString *_Nullable *_Nullable errorOut);
 

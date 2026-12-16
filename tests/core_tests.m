@@ -448,6 +448,14 @@ int main(int argc, const char *argv[]) {
         Check(@"moment time tidied", cr[@"moments"][0][@"at"], @"00:00:01");
         NSDictionary *cr2 = BoloParseCoachJSON(@"{\"headline\": \"x\", \"skills\": [{\"key\": \"structure\", \"score\": 8}, {\"key\": \"assertive\", \"score\": 5}, {\"key\": \"rapport\", \"score\": 7}]}", @"leading", cs);
         {
+            // The recap email: dashes and curly quotes are cleaned, fences and chatter around the JSON are ignored, empty or garbled replies are refused.
+            NSDictionary *r = BoloParseRecap(@"Here you go:\n```json\n{\"subject\": \"Pricing next steps \u2014 Priya\", \"body\": \"Hi Priya,\\n\\nThanks for today \u2014 I\u2019ll send the quote by Friday.\\n\\nGourav\"}\n```");
+            Check(@"recap subject has no dash", r[@"subject"], @"Pricing next steps, Priya");
+            Check(@"recap body has no dash or curly quote", r[@"body"], @"Hi Priya,\n\nThanks for today, I'll send the quote by Friday.\n\nGourav");
+            CheckTrue(@"recap with an empty body is refused", BoloParseRecap(@"{\"subject\": \"x\", \"body\": \"  \"}") == nil);
+            CheckTrue(@"recap that is not JSON is refused", BoloParseRecap(@"Sorry, I can't do that.") == nil);
+        }
+        {
             // More rewrites for one skill: tagged with that skill, repeats skipped, and the skill remembered as searched.
             NSDictionary *base = @{@"moments": @[@{@"at": @"00:01:00", @"said": @"a", @"better": @"b", @"why": @"", @"skill": @"structure"}]};
             NSDictionary *more = BoloAddSkillMoments(base, @"story",
