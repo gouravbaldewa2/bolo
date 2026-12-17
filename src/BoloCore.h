@@ -146,6 +146,9 @@ NSArray<NSDictionary *> *_Nullable BoloTranscribeMeetingAudio(BoloConfig *cfg, B
 
 // Where a meeting recording is cut: @[@[startSample, length], ...], each trimmed to its speech.
 NSArray<NSArray<NSNumber *> *> *BoloMeetingPieces(const float *samples, NSUInteger count, int sampleRate);
+// Extends a run of digitally silent samples (exact zeros, which no real microphone gives) and returns its new length;
+// any real sound resets it to 0.
+NSUInteger BoloSilentRun(const float *samples, NSUInteger count, NSUInteger run);
 // Gives a recording its header back when Bolo stopped before closing it. YES if it was repaired.
 BOOL BoloRepairWav(NSString *path, int sampleRate);
 // Removes words in another script when the language is English, Hindi or Hinglish.
@@ -193,6 +196,8 @@ void BoloDownloadFiles(NSString *dir, NSArray<NSDictionary *> *downloads,
                        void (^progress)(double fraction), void (^done)(NSString *_Nullable error));
 // Who spoke when in a recording: [{"start": ms, "end": ms, "voice": 0-based}], or nil if it couldn't run.
 NSArray<NSDictionary *> *_Nullable BoloVoiceTurns(NSString *wavPath, NSString *_Nullable *_Nullable errorOut);
+// The same with a chosen strictness: higher needs more difference before calling something a new voice.
+NSArray<NSDictionary *> *_Nullable BoloVoiceTurnsAt(NSString *wavPath, double threshold, NSString *_Nullable *_Nullable errorOut);
 // Folds voices heard only in scraps (under 30 s and 3% of the talk) into whoever spoke nearest. Exposed for tests.
 NSArray<NSDictionary *> *BoloTidyVoiceTurns(NSArray<NSDictionary *> *turns);
 // Parses the splitter's output lines ("0.031 -- 6.545 speaker_00"); exposed for tests.

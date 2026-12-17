@@ -25,6 +25,7 @@ typedef void (^SampleSink)(const float *samples, NSUInteger count, double hostTi
 + (instancetype)shared;
 - (NSString *)addSink:(SampleSink)sink forKey:(NSString *)key;   // returns an error message or nil
 - (void)removeSinkForKey:(NSString *)key;
+- (void)reconnect;
 @end
 
 static void SetNotesStage(NSString *dir, NSString *_Nullable stage);
@@ -83,7 +84,9 @@ static void SetNotesStage(NSString *dir, NSString *_Nullable stage);
 }
 
 // Headphones plugged in or the default mic changed: rebuild on the new device.
-- (void)configChanged:(NSNotification *)n {
+- (void)configChanged:(NSNotification *)n { [self reconnect]; }
+
+- (void)reconnect {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!self->_running) return;
         [self stopEngine];
@@ -843,6 +846,7 @@ static CGEventRef TapCallback(CGEventTapProxy proxy, CGEventType type, CGEventRe
     NSTimer *_gymTimer;
     SystemAudio *_sysAudio;
     NSTimer *_notesCapTimer;
+    BOOL _micWarned;
 
     // window, floating bar, transforms
     HubWindow *_hub;
@@ -2426,8 +2430,19 @@ static NSString *ReminderStampPath(void) { return [[BoloConfig supportDir] strin
     _micWav = [[WavStream alloc] initWithPath:[_notesDir stringByAppendingPathComponent:@"me.wav"]];
     _sysWav = room ? nil : [[WavStream alloc] initWithPath:[_notesDir stringByAppendingPathComponent:@"others.wav"]];
     WavStream *mic = _micWav, *sys = _sysWav;
-    NSString *err = [[AudioIn shared] addSink:^(const float *s, NSUInteger n, double t) { [mic append:s count:n hostTime:t]; }
-                                       forKey:@"meeting"];
+    _micWarned = NO;
+    __weak typeof(self) weakApp = self;
+    __block NSUInteger zeroRun = 0;
+    NSString *err = [[AudioIn shared] addSink:^(const float *s, NSUInteger n, double t) {
+        [mic append:s count:n hostTime:t];
+        // Another app can hold the mic so that Bolo gets only zeros: a WhatsApp call with a second recorder
+        // running lost 12 minutes of one side that way, with no sign until the transcript. Reconnect once at
+        // 10 s; if it's still blank at 15 s, say so while there's time to fix it.
+        NSUInteger before = zeroRun;
+        zeroRun = BoloSilentRun(s, n, zeroRun);
+        if (before < kRate * 10 && zeroRun >= kRate * 10) [[AudioIn shared] reconnect];
+        if (before < kRate * 15 && zeroRun >= kRate * 15) dispatch_async(dispatch_get_main_queue(), ^{ [weakApp warnSilentMic]; });
+    } forKey:@"meeting"];
     if (err) { [_hud showMessage:err for:3]; return; }
     _notesRunning = YES;
     _bar.inMeeting = YES;
@@ -2487,6 +2502,14 @@ static NSString *ReminderStampPath(void) { return [[BoloConfig supportDir] strin
         [self->_hud showMessage:[NSString stringWithFormat:@"Coaching this as %@", BoloMeetingTypeLabel(switchTo[(NSUInteger)choice])] for:2];
         [self showCueCardForApp:app];   // the cues change with the type
     }];
+}
+
+- (void)warnSilentMic {
+    if (!_notesRunning || _micWarned) return;
+    _micWarned = YES;
+    [Card showTitle:@"Bolo can't hear your microphone"
+               body:@"Your microphone has sent only silence for 15 seconds. Another app may be holding it, such as a second recorder running on this call. Until that stops, what you say won't be in the notes."
+               note:nil text:nil buttons:@[@"OK"] timeout:30 timeoutChoice:0 handler:nil];
 }
 
 - (void)catchUpMeeting {
@@ -2581,7 +2604,10 @@ static void SetNotesStage(NSString *dir, NSString *_Nullable stage) {
         });
         if (!room && sysFrames > kRate * 10 && BoloVoiceSplitInstalled()) dispatch_group_async(g, q, ^{
             NSString *e = nil;
-            voiceTurns = BoloVoiceTurns(sysPath, &e);
+            // One caller's voice shifts as they move the phone, and 0.7 cut a 1:1 WhatsApp call into two or more
+            // voices. 0.85 kept that caller as one, and still found the same four people on a group call.
+            BOOL call = [app isEqualToString:@"WhatsApp"] || [app isEqualToString:@"FaceTime"];
+            voiceTurns = BoloVoiceTurnsAt(sysPath, call ? 0.85 : 0.7, &e);
             if (e) PasteLog([@"voice split: " stringByAppendingString:e]);
         });
         dispatch_group_wait(g, DISPATCH_TIME_FOREVER);

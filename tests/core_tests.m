@@ -797,6 +797,33 @@ int main(int argc, const char *argv[]) {
                           pieces.count == 2 && fabs([pieces[0][0] doubleValue] / sr - 0.85) < 0.1 && fabs([pieces[1][0] doubleValue] / sr - 21.85) < 0.1
                           && [pieces[0][1] doubleValue] / sr < 1.5);
             }
+            // Talk with short pauses becomes one longer piece, so Whisper hears enough to know the language
+            {
+                int sr = 16000; NSUInteger len = sr * 60;
+                float *x = calloc(len, sizeof(float));
+                srand48(5);
+                for (NSUInteger i = 0; i < len; i++) {
+                    double t = (double)i / sr;
+                    BOOL talking = (t >= 1 && t < 6) || (t >= 7.5 && t < 12) || (t >= 13.5 && t < 18) || (t >= 40 && t < 45);
+                    x[i] = (float)((drand48() - 0.5) * 0.0077) + (talking ? (float)(0.1 * sin(2 * M_PI * 180 * t)) : 0);
+                }
+                NSArray *pieces = BoloMeetingPieces(x, len, sr);
+                free(x);
+                NSMutableArray *desc = [NSMutableArray array];
+                for (NSArray *p in pieces) [desc addObject:[NSString stringWithFormat:@"%.1f-%.1f", [p[0] doubleValue] / sr, ([p[0] doubleValue] + [p[1] doubleValue]) / sr]];
+                CheckTrue([NSString stringWithFormat:@"talk with short pauses is one piece, a reply after a long gap is another (%@)", [desc componentsJoinedByString:@", "]],
+                          pieces.count == 2 && [pieces[0][1] doubleValue] / sr > 15 && [pieces[1][0] doubleValue] / sr > 35);
+            }
+            // A blank microphone sends exact zeros; a quiet room never does
+            {
+                float zeros[1600] = {0}, room[1600];
+                srand48(9);
+                for (int i = 0; i < 1600; i++) room[i] = (float)((drand48() - 0.5) * 0.0006);
+                NSUInteger run = BoloSilentRun(zeros, 1600, 0);
+                run = BoloSilentRun(zeros, 1600, run);
+                CheckTrue(@"exact zeros add up across buffers", run == 3200);
+                CheckTrue(@"a quiet room resets the silent run", BoloSilentRun(room, 1600, run) < 100);
+            }
             // A meeting recording that was never closed gets its header back
             {
                 float tone[8000]; for (int i = 0; i < 8000; i++) tone[i] = 0.1f * sinf(i * 0.07f);

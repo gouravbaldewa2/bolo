@@ -1874,7 +1874,9 @@ NSArray<NSDictionary *> *BoloParseVoiceTurns(NSString *output) {
     return out;
 }
 
-NSArray<NSDictionary *> *BoloVoiceTurns(NSString *wavPath, NSString **errorOut) {
+NSArray<NSDictionary *> *BoloVoiceTurns(NSString *wavPath, NSString **errorOut) { return BoloVoiceTurnsAt(wavPath, 0.7, errorOut); }
+
+NSArray<NSDictionary *> *BoloVoiceTurnsAt(NSString *wavPath, double threshold, NSString **errorOut) {
     if (!BoloVoiceSplitInstalled()) { if (errorOut) *errorOut = @"the voice splitter isn't installed"; return nil; }
     NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:wavPath error:nil];
     double seconds = attrs ? (attrs.fileSize - 44) / 32000.0 : 0;
@@ -1884,7 +1886,7 @@ NSArray<NSDictionary *> *BoloVoiceTurns(NSString *wavPath, NSString **errorOut) 
     // BoloTidyVoiceTurns folds away. Mac test voices split fine at 0.4, so real call audio is the guide here.
     // Run in its own process so a crash there can't take Bolo down.
     NSArray *args = @[@"--segmentation.num-threads=4", @"--embedding.num-threads=4", @"--segmentation.pyannote-window-shift-ratio=0.5",
-                      @"--clustering.cluster-threshold=0.7",
+                      [NSString stringWithFormat:@"--clustering.cluster-threshold=%.2f", threshold],
                       [@"--segmentation.pyannote-model=" stringByAppendingString:VoiceSegModel()],
                       [@"--embedding.model=" stringByAppendingString:VoiceEmbedModel()], wavPath];
     NSString *out = nil, *err = nil;
@@ -2813,6 +2815,12 @@ static void AddField(NSMutableData *body, NSString *boundary, NSString *name, NS
 
 static NSData *ReadWavFloatsAt(NSString *path);
 
+NSUInteger BoloSilentRun(const float *samples, NSUInteger count, NSUInteger run) {
+    // Below one step of 16-bit audio, so rounding in the sample-rate converter can't hide a blank mic.
+    for (NSUInteger i = 0; i < count; i++) run = fabsf(samples[i]) < 1e-5f ? run + 1 : 0;
+    return run;
+}
+
 NSArray<NSArray<NSNumber *> *> *BoloMeetingPieces(const float *s, NSUInteger n, int sr) {
     NSUInteger frame = (NSUInteger)sr / 50, speech = 0, quiet = 0, start = 0, total = 0;
     NSMutableArray *out = [NSMutableArray array];
@@ -2846,8 +2854,20 @@ NSArray<NSArray<NSNumber *> *> *BoloMeetingPieces(const float *s, NSUInteger n, 
         }
     }
     emit(start, n);
+    // Pieces of a few seconds left Whisper guessing the language: on a Hinglish WhatsApp call it wrote English
+    // translations and Czech. Joining neighbours into pieces of up to 25 s cut wrong words from 73% to 55%.
+    // A gap over 5 s still splits, so a short "yes" isn't timed as part of an answer much later.
     NSMutableArray *ranges = [NSMutableArray array];
-    for (NSValue *v in out) { NSRange r = v.rangeValue; [ranges addObject:@[@(r.location), @(r.length)]]; }
+    NSUInteger maxLen = (NSUInteger)sr * 25, maxGap = (NSUInteger)sr * 5;
+    for (NSValue *v in out) {
+        NSRange r = v.rangeValue;
+        NSArray *last = ranges.lastObject;
+        NSUInteger ls = [last[0] unsignedIntegerValue], le = ls + [last[1] unsignedIntegerValue];
+        if (last && r.location >= le && r.location - le <= maxGap && NSMaxRange(r) - ls <= maxLen)
+            ranges[ranges.count - 1] = @[@(ls), @(NSMaxRange(r) - ls)];
+        else
+            [ranges addObject:@[@(r.location), @(r.length)]];
+    }
     return ranges;
 }
 
@@ -2857,11 +2877,9 @@ static BOOL TranscribeMeetingPiece(BoloConfig *cfg, BoloWhisperServer *server, c
                                    double offsetMs, NSString *language, NSString *prompt, NSMutableArray *segs) {
     NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"bolo-meeting-%@.wav", NSUUID.UUID.UUIDString]];
     BoloWriteWav(tmp, s + a, len, 16000);
-    int ctx = [language isEqualToString:@"auto"] ? 0 : BoloAudioWindow(len / 16000.0);
-    if (ctx >= 1500) ctx = 0;
+    // Always the full listening window: the shrunken one that speeds up dictation made a call loop ("Happy May" eight times).
     NSString *err = nil;
-    NSString *raw = [server transcribeWav:tmp language:language prompt:prompt audioCtx:ctx error:&err];
-    if (raw && ctx && LooksOff(raw, language)) raw = [server transcribeWav:tmp language:language prompt:prompt audioCtx:0 error:&err];
+    NSString *raw = [server transcribeWav:tmp language:language prompt:prompt audioCtx:0 error:&err];
     [[NSFileManager defaultManager] removeItemAtPath:tmp error:nil];
     if (!raw) return NO;
     {
